@@ -1,6 +1,6 @@
 # LinuxSA — GTA: San Andreas (Native Linux x86_64)
 
-[![CI](https://github.com/muzammilshafique/LinuxSA/actions/workflows/ci.yml/badge.svg)](https://github.com/muzammilshafique/LinuxSA/actions/workflows/ci.yml)
+[![CI](https://github.com/muzammilshafique/LinuxSA/workflows/CI/badge.svg)](https://github.com/muzammilshafique/LinuxSA/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/muzammilshafique/LinuxSA?label=release)](https://github.com/muzammilshafique/LinuxSA/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20x86__64-informational)
