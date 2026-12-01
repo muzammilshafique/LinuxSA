@@ -23,6 +23,8 @@ void update_imports(void);
 struct SDL_Window;
 void linux_set_sdl_context(struct SDL_Window *window, void *context);
 struct SDL_Window *linux_get_sdl_window(void);
+void linux_set_desired_swap_interval(int interval);
+int linux_get_applied_swap_interval(void);
 
 typedef struct {
   unsigned int fbo;

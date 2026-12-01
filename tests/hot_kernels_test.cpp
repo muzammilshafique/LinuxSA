@@ -18,6 +18,9 @@ int g_cfg_ps2_corona_rotation = 0;
 int g_cfg_reflection_interval = 1;
 int g_cfg_fast_postfx = 0;
 int g_cfg_max_rt_shadows = 12;
+int g_cfg_rt_shadow_interval = 1;
+int g_cfg_ps2_car_reflections = 1;
+float g_cfg_render_scale = 1.0f;
 
 static int g_mutex_locks = 0;
 static int g_mutex_unlocks = 0;
@@ -57,6 +60,30 @@ void gtasa_glVertexAttrib4fv(uint32_t idx, const float *v) {
     g_gl_va4_calls++;
     memcpy(g_gl_last_va4, v, 16);
 }
+
+static uint32_t g_gl_buf_target = 0;
+static intptr_t g_gl_buf_size = 0;
+static uint32_t g_gl_buf_usage = 0;
+static int g_stream_ring_enabled_mock = 1;
+static uintptr_t g_stream_vb_ret = 0x100;
+static uintptr_t g_stream_ib_ret = 0x200;
+
+void gtasa_glBufferData(uint32_t target, intptr_t size, const void *data, uint32_t usage) {
+    (void)data;
+    g_gl_buf_target = target;
+    g_gl_buf_size = size;
+    g_gl_buf_usage = usage;
+}
+
+uintptr_t gtasa_gl_stream_vb_upload(const void *data, uint32_t size) {
+    (void)data; (void)size;
+    return g_stream_ring_enabled_mock ? g_stream_vb_ret : 0;
+}
+
+uintptr_t gtasa_gl_stream_ib_upload(const void *data, uint32_t size) {
+    (void)data; (void)size;
+    return g_stream_ring_enabled_mock ? g_stream_ib_ret : 0;
+}
 }
 
 A64RecompFn recomp_resolve_fast(uint64_t target_addr) {
@@ -82,9 +109,31 @@ void recomp_dispatch(A64Ctx * __restrict ctx, uint64_t target_addr) {
     memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(ctx->x[0])), &rp, 8);
 }
 
+static uint32_t g_mock_mip_size = 1024U;
+static int g_mock_shadow_store_calls = 0;
+static int g_mock_shadow_update_calls = 0;
+static uint64_t g_mock_shadow_updated[40];
+
 A64_RECOMP_FN void recomp_g_7d5260(A64Ctx * __restrict ctx) {
     (void)ctx;
     g_sem_posts++;
+}
+A64_RECOMP_FN void recomp_g_7d525c(A64Ctx * __restrict ctx) { (void)ctx; }
+A64_RECOMP_FN void recomp_g_7d5090(A64Ctx * __restrict ctx) { (void)ctx; }
+A64_RECOMP_FN void recomp_g_7ced2c(A64Ctx * __restrict ctx) { ctx->x[0] = 1ULL; }
+A64_RECOMP_FN void recomp_g_7cec8c(A64Ctx * __restrict ctx) { (void)ctx; }
+A64_RECOMP_FN void recomp_g_7cecd4(A64Ctx * __restrict ctx) { (void)ctx; }
+A64_RECOMP_FN void recomp_g_790028(A64Ctx * __restrict ctx) { (void)ctx; }
+A64_RECOMP_FN void recomp_g_78fd04(A64Ctx * __restrict ctx) { (void)ctx; }
+A64_RECOMP_FN void recomp_g_78ede4(A64Ctx * __restrict ctx) { ctx->x[0] = g_mock_mip_size; }
+A64_RECOMP_FN void recomp_g_5e7bf4(A64Ctx * __restrict ctx) {
+    g_mock_shadow_store_calls++;
+    ctx->x[0] = 1ULL;
+}
+A64_RECOMP_FN void recomp_g_5e56e8(A64Ctx * __restrict ctx) {
+    if (g_mock_shadow_update_calls < 40)
+        g_mock_shadow_updated[g_mock_shadow_update_calls] = ctx->x[0];
+    g_mock_shadow_update_calls++;
 }
 
 /* Declarations of all native hot-kernel overrides under test */
@@ -114,6 +163,12 @@ A64_RECOMP_FN void recomp_g_791998(A64Ctx * __restrict ctx);
 A64_RECOMP_FN void recomp_g_791c94(A64Ctx * __restrict ctx);
 A64_RECOMP_FN void recomp_g_7928a8(A64Ctx * __restrict ctx);
 A64_RECOMP_FN void recomp_g_793a04(A64Ctx * __restrict ctx);
+A64_RECOMP_FN void recomp_g_78fe28(A64Ctx * __restrict ctx);
+A64_RECOMP_FN void recomp_g_78fe88(A64Ctx * __restrict ctx);
+A64_RECOMP_FN void recomp_g_790148(A64Ctx * __restrict ctx);
+A64_RECOMP_FN void recomp_g_7901a8(A64Ctx * __restrict ctx);
+A64_RECOMP_FN void recomp_g_794dc0(A64Ctx * __restrict ctx);
+A64_RECOMP_FN void recomp_g_5e5d34(A64Ctx * __restrict ctx);
 
 struct RwV3d { float x, y, z; };
 struct RwMatrix {
@@ -524,6 +579,125 @@ static void test_renderqueue_and_es2shader_select() {
     ctx.v[0].f32[0] = 2.0f;
     recomp_g_3c875c(&ctx);
     assert(ctx.x[0] == 0ULL);
+
+    /* Test Phase 2: RQ_Command_rqVertexBufferUpdate/CPU & rqIndexBufferUpdate/CPU */
+    uint64_t cpu_vb_data = 0, cpu_ib_data = 0;
+    uint32_t cpu_vb_size = 0, cpu_ib_size = 0;
+    *(uint64_t *)(fake_game + 0x83ea00ULL) = (uint64_t)(uintptr_t)&cpu_vb_data;
+    *(uint64_t *)(fake_game + 0x83ea10ULL) = (uint64_t)(uintptr_t)&cpu_vb_size;
+    *(uint64_t *)(fake_game + 0x83ea28ULL) = (uint64_t)(uintptr_t)&cpu_ib_data;
+    *(uint64_t *)(fake_game + 0x83ea38ULL) = (uint64_t)(uintptr_t)&cpu_ib_size;
+
+    alignas(16) uint8_t fake_vb_obj[32]{};
+    alignas(16) uint8_t cmd_buf[128]{};
+    *(uint64_t *)(cmd_buf + 0) = (uint64_t)(uintptr_t)fake_vb_obj;
+    *(uint32_t *)(cmd_buf + 8) = 24U;
+    uint64_t rp_vbu = (uint64_t)(uintptr_t)cmd_buf;
+    ctx.x[0] = (uint64_t)(uintptr_t)&rp_vbu;
+    recomp_g_78fe28(&ctx);
+    assert(g_gl_buf_target == 0x8892U && g_gl_buf_size == 24 && g_gl_buf_usage == 0x88e8U);
+    assert(*(uint32_t *)(fake_vb_obj + 8) == 24U);
+    assert(rp_vbu == (uint64_t)(uintptr_t)(cmd_buf + 16 + 24));
+
+    *(uint32_t *)(cmd_buf + 0) = 32U;
+    uint64_t rp_vbc = (uint64_t)(uintptr_t)cmd_buf;
+    g_stream_ring_enabled_mock = 1;
+    ctx.x[0] = (uint64_t)(uintptr_t)&rp_vbc;
+    recomp_g_78fe88(&ctx);
+    assert(cpu_vb_data == g_stream_vb_ret && cpu_vb_size == 32U);
+
+    rp_vbc = (uint64_t)(uintptr_t)cmd_buf;
+    g_stream_ring_enabled_mock = 0;
+    ctx.x[0] = (uint64_t)(uintptr_t)&rp_vbc;
+    recomp_g_78fe88(&ctx);
+    assert(cpu_vb_data == (uint64_t)(uintptr_t)(cmd_buf + 8) && cpu_vb_size == 32U);
+
+    *(uint32_t *)(cmd_buf + 0) = 16U;
+    uint64_t rp_ibc = (uint64_t)(uintptr_t)cmd_buf;
+    g_stream_ring_enabled_mock = 1;
+    ctx.x[0] = (uint64_t)(uintptr_t)&rp_ibc;
+    recomp_g_7901a8(&ctx);
+    assert(cpu_ib_data == g_stream_ib_ret && cpu_ib_size == 16U);
+
+    /* Test Phase 1: ES2Texture::UploadMip async inline (<= 256KB -> no Flush wait) */
+    alignas(16) uint8_t rq_mem[0x500]{};
+    alignas(16) uint8_t rq_ring[8192]{};
+    *(uint64_t *)(rq_mem + 0x410) = (uint64_t)(uintptr_t)rq_ring;
+    *(uint64_t *)(rq_mem + 0x418) = (uint64_t)(uintptr_t)(rq_ring + sizeof(rq_ring));
+    *(uint64_t *)(rq_mem + 0x458) = (uint64_t)(uintptr_t)rq_ring;
+    *(uint64_t *)(rq_mem + 0x460) = (uint64_t)(uintptr_t)rq_ring;
+    *(uint64_t *)(rq_mem + 0x468) = (uint64_t)(uintptr_t)rq_ring;
+    uint64_t rq_mip_ptr = (uint64_t)(uintptr_t)rq_mem;
+    *(uint64_t *)(fake_game + 0x8379f0ULL) = (uint64_t)(uintptr_t)&rq_mip_ptr;
+
+    alignas(16) uint8_t mip_src[256];
+    memset(mip_src, 0x5A, sizeof(mip_src));
+    g_mock_mip_size = sizeof(mip_src);
+    int prev_sem = g_sem_posts;
+    ctx.x[0] = (uint64_t)(uintptr_t)fake_tex;
+    ctx.x[1] = 0ULL;
+    ctx.x[2] = (uint64_t)(uintptr_t)mip_src;
+    recomp_g_794dc0(&ctx);
+    assert(g_sem_posts == prev_sem); /* zero Flush stall! */
+    assert(*(uint32_t *)(rq_ring + 0) == 0x16U); /* rqTextureMip cmd */
+    assert(*(uint32_t *)(rq_ring + 20) == 1U);   /* inline=1 */
+    assert(rq_ring[24] == 0x5A && rq_ring[24 + 255] == 0x5A);
+
+    /* Test Phase 2: CRealTimeShadowManager::Update (inline sort + cadence) */
+    alignas(16) uint8_t mob_settings[0x100]{};
+    *(uint32_t *)(mob_settings + 0xd8) = 1U;
+    *(uint64_t *)(fake_game + 0x8373d0ULL) = (uint64_t)(uintptr_t)mob_settings;
+
+    alignas(16) uint8_t cam_ent[0x40]{}; /* pos @ +0x08 = (0,0,0), mat @ +0x18 = 0 */
+    *(uint64_t *)(fake_game + 0x837360ULL) = (uint64_t)(uintptr_t)cam_ent;
+
+    uint32_t tc_idx = 0U;
+    float tc_vals[6] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f };
+    *(uint64_t *)(fake_game + 0x83a7b8ULL) = (uint64_t)(uintptr_t)&tc_idx;
+    *(uint64_t *)(fake_game + 0x83a810ULL) = (uint64_t)(uintptr_t)&tc_vals[0];
+    *(uint64_t *)(fake_game + 0x83a818ULL) = (uint64_t)(uintptr_t)&tc_vals[1];
+    *(uint64_t *)(fake_game + 0x83a7f0ULL) = (uint64_t)(uintptr_t)&tc_vals[2];
+    *(uint64_t *)(fake_game + 0x83a7f8ULL) = (uint64_t)(uintptr_t)&tc_vals[3];
+    *(uint64_t *)(fake_game + 0x83a800ULL) = (uint64_t)(uintptr_t)&tc_vals[4];
+    *(uint64_t *)(fake_game + 0x83a808ULL) = (uint64_t)(uintptr_t)&tc_vals[5];
+
+    alignas(16) uint8_t mgr[0x160]{};
+    alignas(16) uint8_t slot_objs[40][0x20]{};
+    alignas(16) uint8_t owner_objs[3][0x200]{};
+    alignas(16) uint8_t cam_objs[40][0x10]{};
+    alignas(16) uint8_t rcam_objs[40][0x90]{};
+    alignas(16) uint8_t fb_objs[40][0x20]{};
+
+    for (int i = 0; i < 40; ++i) {
+        *(uint32_t *)(fb_objs[i] + 0x18) = (i < 4) ? 512U : ((i < 12) ? 128U : 16U);
+        *(uint64_t *)(rcam_objs[i] + 0x80) = (uint64_t)(uintptr_t)fb_objs[i];
+        *(uint64_t *)(cam_objs[i] + 0x00) = (uint64_t)(uintptr_t)rcam_objs[i];
+        *(uint64_t *)(slot_objs[i] + 0x10) = (uint64_t)(uintptr_t)cam_objs[i];
+        *(uint64_t *)(mgr + 0x08 + i * 8) = (uint64_t)(uintptr_t)slot_objs[i];
+    }
+    /* Slot 0: player at dist 100 (stays slot 0!), Slot 1: ped at dist 50, Slot 2: closer ped at dist 10 */
+    *(float *)(owner_objs[0] + 0x08) = 100.0f;
+    *(float *)(owner_objs[1] + 0x08) = 50.0f;
+    *(float *)(owner_objs[2] + 0x08) = 10.0f;
+    for (int i = 0; i < 3; ++i) {
+        *(uint64_t *)(slot_objs[i] + 0x00) = (uint64_t)(uintptr_t)owner_objs[i];
+        *(uint8_t *)(slot_objs[i] + 0x08) = 1U;  /* requested */
+        *(uint8_t *)(slot_objs[i] + 0x09) = 50U; /* intensity */
+    }
+    g_cfg_max_rt_shadows = 8;
+    g_cfg_rt_shadow_interval = 1;
+    g_mock_shadow_store_calls = 0;
+    g_mock_shadow_update_calls = 0;
+    ctx.x[0] = (uint64_t)(uintptr_t)mgr;
+    recomp_g_5e5d34(&ctx);
+    assert(g_mock_shadow_store_calls == 3);
+    assert(g_mock_shadow_update_calls == 3);
+    /* Slot 0 remained player; Slot 1 is now the closer ped (owner_objs[2]) */
+    assert(*(uint64_t *)(mgr + 0x08) == (uint64_t)(uintptr_t)slot_objs[0]);
+    assert(*(uint64_t *)(mgr + 0x10) == (uint64_t)(uintptr_t)slot_objs[2]);
+    assert(*(uint64_t *)(mgr + 0x18) == (uint64_t)(uintptr_t)slot_objs[1]);
+    /* All requested flags cleared */
+    assert(*(uint8_t *)(slot_objs[0] + 0x08) == 0U && *(uint8_t *)(slot_objs[2] + 0x08) == 0U);
 }
 
 int main() {

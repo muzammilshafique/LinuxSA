@@ -12,13 +12,28 @@
 
 #include "a64_runtime.h"
 
+#include <cmath>
 #include <cstring>
+#include <limits>
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
 #if defined(__x86_64__)
 #include <immintrin.h>
 #endif
 
-/* OS_SemaphorePost called on RenderQueue full-buffer flush inside ES2Shader::Select */
-A64_RECOMP_FN void recomp_g_7d5260(A64Ctx * __restrict ctx);
+/* OS / RenderQueue helper declarations called by native overrides */
+A64_RECOMP_FN void recomp_g_7d5260(A64Ctx * __restrict ctx); /* OS_SemaphoreWait */
+A64_RECOMP_FN void recomp_g_7d525c(A64Ctx * __restrict ctx); /* OS_SemaphorePost */
+A64_RECOMP_FN void recomp_g_7d5090(A64Ctx * __restrict ctx); /* OS_ThreadSetValue */
+A64_RECOMP_FN void recomp_g_7ced2c(A64Ctx * __restrict ctx); /* OS_CanGameRender */
+A64_RECOMP_FN void recomp_g_7cec8c(A64Ctx * __restrict ctx); /* AND_RenderThread_CheckContext */
+A64_RECOMP_FN void recomp_g_7cecd4(A64Ctx * __restrict ctx); /* AND_RenderThread_ReleaseContext */
+A64_RECOMP_FN void recomp_g_790028(A64Ctx * __restrict ctx); /* RQIndexBuffer::SetSafe */
+A64_RECOMP_FN void recomp_g_78fd04(A64Ctx * __restrict ctx); /* RQVertexBuffer::SetSafe */
+A64_RECOMP_FN void recomp_g_78ede4(A64Ctx * __restrict ctx); /* RQTexture::GetMipSize */
+A64_RECOMP_FN void recomp_g_5e7bf4(A64Ctx * __restrict ctx); /* CShadows::StoreRealTimeShadow */
+A64_RECOMP_FN void recomp_g_5e56e8(A64Ctx * __restrict ctx); /* CRealTimeShadow::Update */
 
 namespace {
 
@@ -475,6 +490,65 @@ A64_RECOMP_FN void recomp_g_78d774(A64Ctx * __restrict ctx) {
     }
 }
 
+/* ---- Zero-poll RenderQueue condvar sleep/wake (5W TDP C-state residency) ----
+ * Replaces RenderQueue::RunThread's stock usleep(30) (33,333 wakeups/sec!) with
+ * a Dekker-fenced monotonic condvar wait. On the hot path while RQ is active,
+ * rq_wake_if_sleeping() is a single atomic load (zero mutex, zero syscall). */
+static pthread_mutex_t s_rq_wait_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_rq_wait_cond;
+static pthread_once_t s_rq_wait_once = PTHREAD_ONCE_INIT;
+static int s_rq_sleeping = 0;
+
+static void rq_wait_init_once(void) {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&s_rq_wait_cond, &attr);
+    pthread_condattr_destroy(&attr);
+}
+
+static inline void rq_wake_if_sleeping(void) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&s_rq_sleeping, __ATOMIC_ACQUIRE) != 0, 0)) {
+        pthread_once(&s_rq_wait_once, rq_wait_init_once);
+        pthread_mutex_lock(&s_rq_wait_mtx);
+        pthread_cond_signal(&s_rq_wait_cond);
+        pthread_mutex_unlock(&s_rq_wait_mtx);
+    }
+}
+
+/* Per-RQ-thread direct handler cache shared by ProcessAll & RunThread flush drain */
+static uint64_t s_rq_cmd_addr[128] = {};
+static A64RecompFn s_rq_cmd_fn[128] = {};
+
+static inline void rq_dispatch_one(A64Ctx * __restrict ctx, uint64_t rq, uint64_t &rp) {
+    const uint16_t cmd_id = guest_rd<uint16_t>(rp);
+    rp += 4ULL;
+    const uint64_t sp_slot = ctx->sp - 16ULL;
+    guest_wr<uint64_t>(sp_slot, rp);
+    const uint64_t handler = guest_rd<uint64_t>(rq + (static_cast<uint64_t>(cmd_id) << 3));
+    ctx->sp = sp_slot;
+    ctx->x[0] = sp_slot;
+    A64RecompFn fn = nullptr;
+    if (__builtin_expect(cmd_id < 128U, 1)) {
+        if (__builtin_expect(s_rq_cmd_addr[cmd_id] == handler, 1)) {
+            fn = s_rq_cmd_fn[cmd_id];
+        } else {
+            fn = recomp_resolve_fast(handler);
+            s_rq_cmd_addr[cmd_id] = handler;
+            s_rq_cmd_fn[cmd_id] = fn;
+        }
+    }
+    if (__builtin_expect(fn != nullptr, 1)) {
+        fn(ctx);
+    } else {
+        recomp_dispatch(ctx, handler);
+    }
+    rp = guest_rd<uint64_t>(sp_slot);
+    ctx->sp = sp_slot + 16ULL;
+    guest_wr<uint64_t>(rq + 0x458ULL, rp);
+}
+
 // _ZN11RenderQueue10ProcessAllEv @ 0x78cdd8
 // CRITICAL 5W TDP FIX: Original Rockstar ARM64 code held rq->mutex across EVERY
 // OpenGL call (glDrawElements/glUniform/ioctl) while Main thread locked rq->mutex
@@ -494,11 +568,6 @@ A64_RECOMP_FN void recomp_g_78cdd8(A64Ctx * __restrict ctx) {
     const uint64_t mutex_addr = rq + 0x42cULL;
     const uint64_t can_render_addr = g_recomp_game_base + 0xd19140ULL;
 
-    /* Per-RQ-thread direct handler cache: bypasses recomp_dispatch table lookups
-     * for all 78 RenderQueue commands (saves ~0.5% RQ CPU). */
-    static uint64_t s_cmd_addr[128] = {};
-    static A64RecompFn s_cmd_fn[128] = {};
-
     bool did_any = false;
     for (;;) {
         a64_raw_mutex_lock(mutex_addr);
@@ -516,31 +585,7 @@ A64_RECOMP_FN void recomp_g_78cdd8(A64Ctx * __restrict ctx) {
                 can_render = false;
                 break;
             }
-            const uint16_t cmd_id = guest_rd<uint16_t>(rp);
-            rp += 4ULL;
-            const uint64_t sp_slot = ctx->sp - 16ULL;
-            guest_wr<uint64_t>(sp_slot, rp);
-            const uint64_t handler = guest_rd<uint64_t>(rq + (static_cast<uint64_t>(cmd_id) << 3));
-            ctx->sp = sp_slot;
-            ctx->x[0] = sp_slot;
-            A64RecompFn fn = nullptr;
-            if (__builtin_expect(cmd_id < 128U, 1)) {
-                if (__builtin_expect(s_cmd_addr[cmd_id] == handler, 1)) {
-                    fn = s_cmd_fn[cmd_id];
-                } else {
-                    fn = recomp_resolve_fast(handler);
-                    s_cmd_addr[cmd_id] = handler;
-                    s_cmd_fn[cmd_id] = fn;
-                }
-            }
-            if (__builtin_expect(fn != nullptr, 1)) {
-                fn(ctx);
-            } else {
-                recomp_dispatch(ctx, handler);
-            }
-            rp = guest_rd<uint64_t>(sp_slot);
-            ctx->sp = sp_slot + 16ULL;
-            guest_wr<uint64_t>(rq + 0x458ULL, rp);
+            rq_dispatch_one(ctx, rq, rp);
         }
         if (__builtin_expect(!can_render, 0)) {
             guest_wr<uint64_t>(rq + 0x458ULL, rp);
@@ -548,6 +593,134 @@ A64_RECOMP_FN void recomp_g_78cdd8(A64Ctx * __restrict ctx) {
         }
     }
     ctx->x[0] = did_any ? 1ULL : 0ULL;
+}
+
+// _ZN11RenderQueue5FlushEv @ 0x78cf60
+A64_RECOMP_FN void recomp_g_78cf60(A64Ctx * __restrict ctx) {
+    const uint64_t rq = ctx->x[0];
+    if (!ptr_valid(rq)) return;
+    a64_stlr<uint8_t>(rq + 0x428ULL, 1U);
+    rq_wake_if_sleeping();
+    ctx->x[0] = guest_rd<uint64_t>(g_recomp_game_base + 0xd13aa0ULL);
+    recomp_g_7d5260(ctx);
+}
+
+// _ZN11RenderQueue6FinishEv @ 0x78cf78
+A64_RECOMP_FN void recomp_g_78cf78(A64Ctx * __restrict ctx) {
+    const uint64_t rq = ctx->x[0];
+    if (!ptr_valid(rq)) return;
+    a64_stlr<uint8_t>(rq + 0x429ULL, 1U);
+    rq_wake_if_sleeping();
+    ctx->x[0] = guest_rd<uint64_t>(g_recomp_game_base + 0xd13aa8ULL);
+    recomp_g_7d5260(ctx);
+}
+
+// _ZN11RenderQueue9RunThreadEv @ 0x78cf90
+// Replaces stock usleep(30) busy-poll (33,333 wakeups/sec) with zero-poll
+// condvar wait so the laptop CPU enters deep PC6-PC8 C-states between frames.
+A64_RECOMP_FN void recomp_g_78cf90(A64Ctx * __restrict ctx) {
+    const uint64_t rq = ctx->x[0];
+    if (!ptr_valid(rq)) return;
+
+    recomp_g_7d5090(ctx); /* OS_ThreadSetValue(rq) */
+
+    const uint64_t quit_flag_addr = g_recomp_game_base + 0xd13ab0ULL;
+    const uint64_t mutex_addr = rq + 0x42cULL;
+    auto *flush_ptr = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(rq + 0x428ULL));
+    auto *finish_ptr = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(rq + 0x429ULL));
+
+    while ((a64_ldar<uint8_t>(quit_flag_addr) & 1U) == 0U) {
+        for (;;) {
+            recomp_g_7ced2c(ctx); /* OS_CanGameRender() */
+            if ((ctx->x[0] & 1ULL) != 0ULL)
+                break;
+            if ((a64_ldar<uint8_t>(quit_flag_addr) & 1U) != 0U)
+                goto done;
+            usleep(10000);
+        }
+
+        recomp_g_7cec8c(ctx); /* ensure EGL context current */
+
+        ctx->x[0] = rq;
+        recomp_g_78cdd8(ctx);
+        const bool did_any = (ctx->x[0] & 1ULL) != 0ULL;
+
+        uint8_t expected = 1U;
+        if (__builtin_expect(__atomic_compare_exchange_n(flush_ptr, &expected, 0U,
+                                                         false, __ATOMIC_ACQ_REL,
+                                                         __ATOMIC_RELAXED), 0)) {
+            a64_raw_mutex_lock(mutex_addr);
+            uint64_t rp = guest_rd<uint64_t>(rq + 0x458ULL);
+            for (;;) {
+                const uint64_t wp = guest_rd<uint64_t>(rq + 0x460ULL);
+                if (rp >= wp)
+                    break;
+                recomp_g_7ced2c(ctx);
+                if ((ctx->x[0] & 1ULL) == 0ULL) {
+                    rp = guest_rd<uint64_t>(rq + 0x458ULL);
+                    continue;
+                }
+                rp = guest_rd<uint64_t>(rq + 0x458ULL);
+                rq_dispatch_one(ctx, rq, rp);
+            }
+            /* Only copy out CPU VB/IB if they hold raw pointers into the RQ ring,
+             * never when they hold a persistent GPU streaming ring offset (< 16 MB). */
+            const uint64_t ib_slot = guest_rd<uint64_t>(g_recomp_game_base + 0x83ea28ULL);
+            if (ptr_valid(ib_slot) && guest_rd<uint64_t>(ib_slot) >= 0x1000000ULL)
+                recomp_g_790028(ctx); /* RQIndexBuffer::SetSafe */
+            const uint64_t vb_slot = guest_rd<uint64_t>(g_recomp_game_base + 0x83ea00ULL);
+            if (ptr_valid(vb_slot) && guest_rd<uint64_t>(vb_slot) >= 0x1000000ULL)
+                recomp_g_78fd04(ctx); /* RQVertexBuffer::SetSafe */
+            const uint64_t buf_start = guest_rd<uint64_t>(rq + 0x410ULL);
+            guest_wr<uint64_t>(rq + 0x460ULL, buf_start);
+            guest_wr<uint64_t>(rq + 0x468ULL, buf_start);
+            guest_wr<uint64_t>(rq + 0x458ULL, buf_start);
+            a64_raw_mutex_unlock(mutex_addr);
+
+            ctx->x[0] = guest_rd<uint64_t>(g_recomp_game_base + 0xd13aa0ULL);
+            recomp_g_7d525c(ctx); /* OS_SemaphorePost(flushSem) */
+        }
+
+        expected = 1U;
+        if (__atomic_compare_exchange_n(finish_ptr, &expected, 0U,
+                                        false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED)) {
+            ctx->x[0] = rq;
+            recomp_g_78cdd8(ctx);
+            ctx->x[0] = guest_rd<uint64_t>(g_recomp_game_base + 0xd13aa8ULL);
+            recomp_g_7d525c(ctx); /* OS_SemaphorePost(finishSem) */
+        }
+
+        if (!did_any) {
+            pthread_once(&s_rq_wait_once, rq_wait_init_once);
+            pthread_mutex_lock(&s_rq_wait_mtx);
+            __atomic_store_n(&s_rq_sleeping, 1, __ATOMIC_SEQ_CST);
+
+            const uint64_t rp_now = guest_rd<uint64_t>(rq + 0x458ULL);
+            const uint64_t wp_now = __atomic_load_n(
+                reinterpret_cast<uint64_t *>(static_cast<uintptr_t>(rq + 0x460ULL)),
+                __ATOMIC_ACQUIRE);
+            const uint8_t fl_now = __atomic_load_n(flush_ptr, __ATOMIC_ACQUIRE);
+            const uint8_t fn_now = __atomic_load_n(finish_ptr, __ATOMIC_ACQUIRE);
+            const uint8_t qt_now = a64_ldar<uint8_t>(quit_flag_addr);
+
+            if (rp_now >= wp_now && fl_now == 0U && fn_now == 0U && !(qt_now & 1U)) {
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                ts.tv_nsec += 20000000L; /* 20 ms ceiling (zero-wakeup during 30 FPS idle) */
+                if (ts.tv_nsec >= 1000000000L) {
+                    ts.tv_sec += 1;
+                    ts.tv_nsec -= 1000000000L;
+                }
+                pthread_cond_timedwait(&s_rq_wait_cond, &s_rq_wait_mtx, &ts);
+            }
+            __atomic_store_n(&s_rq_sleeping, 0, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&s_rq_wait_mtx);
+        }
+    }
+
+done:
+    recomp_g_7cecd4(ctx); /* release EGL context */
 }
 
 // _ZN11RenderQueue12QueueCommandE9RQCommand @ 0x78d2f8
@@ -587,6 +760,7 @@ A64_RECOMP_FN void recomp_g_78d348(A64Ctx * __restrict ctx) {
                          guest_rd<uint64_t>(rq + 0x418ULL), 0)) {
         a64_raw_mutex_unlock(mutex_addr);
         a64_stlr<uint8_t>(rq + 0x428ULL, 1U);
+        rq_wake_if_sleeping();
         ctx->x[0] = guest_rd<uint64_t>(g_recomp_game_base + 0xd13aa0ULL);
         recomp_g_7d5260(ctx);
         a64_raw_mutex_lock(mutex_addr);
@@ -621,9 +795,11 @@ A64_RECOMP_FN void recomp_g_78d244(A64Ctx * __restrict ctx) {
             guest_wr<uint64_t>(tok, 0ULL);
         }
     }
+    rq_wake_if_sleeping();
 
     if (__builtin_expect((wp + 0x400ULL) > q_end, 0)) {
         a64_stlr<uint8_t>(rq + 0x428ULL, 1U);
+        rq_wake_if_sleeping();
         ctx->x[0] = guest_rd<uint64_t>(g_recomp_game_base + 0xd13aa0ULL);
         recomp_g_7d5260(ctx);
     }
@@ -756,14 +932,16 @@ A64_RECOMP_FN void recomp_g_791c94(A64Ctx * __restrict ctx) {
     // End-of-uniform-stream sentinel (tag 8)
     put_u32(8U);
 
-    // RenderQueue::ApplyQueued: commit write_ptr, unlock mutex, wake worker if near end
+    // RenderQueue::ApplyQueued: commit write_ptr, unlock mutex, wake worker
     guest_wr(rq_addr + 0x468ULL, wp);
     guest_wr(rq_addr + 0x460ULL, wp);
     const uint64_t q_end = guest_rd<uint64_t>(rq_addr + 0x418ULL);
     a64_raw_mutex_unlock(mutex_addr);
+    rq_wake_if_sleeping();
 
     if (__builtin_expect((wp + 0x400ULL) > q_end, 0)) {
         a64_stlr<uint8_t>(rq_addr + 0x428ULL, 1U);
+        rq_wake_if_sleeping();
         ctx->x[0] = guest_rd<uint64_t>(g_recomp_game_base + 0xd13aa0ULL);
         recomp_g_7d5260(ctx);
     }
@@ -981,5 +1159,356 @@ A64_RECOMP_FN void recomp_g_793a04(A64Ctx * __restrict ctx) {
     if (ptr_valid(active_arr)) {
         const uint32_t gl_id = ptr_valid(tex) ? guest_rd<uint32_t>(tex + 0x30ULL) : 0U;
         guest_wr<uint32_t>(active_arr + (static_cast<uint64_t>(unit) << 2), gl_id);
+    }
+}
+
+// _ZN10ES2Texture9UploadMipEjPKv @ 0x794dc0
+// Copies mip payloads <= 256 KB inline into the 4 MB RenderQueue command buffer
+// (using RQ_Command_rqTextureMip's native inline=1 path) and eliminates the
+// stock unconditional RenderQueue::Flush() stall on every streamed texture mip.
+A64_RECOMP_FN void recomp_g_794dc0(A64Ctx * __restrict ctx) {
+    const uint64_t tex = ctx->x[0];
+    const uint32_t mip = static_cast<uint32_t>(ctx->x[1]);
+    const uint64_t data = ctx->x[2];
+    if (!ptr_valid(tex)) return;
+
+    recomp_g_78ede4(ctx); /* RQTexture::GetMipSize(tex, mip) */
+    const uint32_t mip_bytes = static_cast<uint32_t>(ctx->x[0]);
+
+    const uint64_t rq_slot = guest_rd<uint64_t>(g_recomp_game_base + 0x8379f0ULL);
+    if (!ptr_valid(rq_slot)) return;
+    const uint64_t rq = guest_rd<uint64_t>(rq_slot);
+    if (!ptr_valid(rq)) return;
+
+    const bool use_inline = ptr_valid(data) && mip_bytes > 0U && mip_bytes <= 262144U;
+    const uint64_t reserve_bytes = use_inline ? (static_cast<uint64_t>(mip_bytes) + 64ULL) : 64ULL;
+
+    const uint64_t mutex_addr = rq + 0x42cULL;
+    a64_raw_mutex_lock(mutex_addr);
+    if (__builtin_expect((guest_rd<uint64_t>(rq + 0x460ULL) + reserve_bytes) >
+                         guest_rd<uint64_t>(rq + 0x418ULL), 0)) {
+        a64_raw_mutex_unlock(mutex_addr);
+        a64_stlr<uint8_t>(rq + 0x428ULL, 1U);
+        rq_wake_if_sleeping();
+        ctx->x[0] = guest_rd<uint64_t>(g_recomp_game_base + 0xd13aa0ULL);
+        recomp_g_7d5260(ctx);
+        a64_raw_mutex_lock(mutex_addr);
+    }
+
+    const uint64_t seq = guest_rd<uint64_t>(rq + 0x478ULL) + 1ULL;
+    guest_wr<uint64_t>(rq + 0x478ULL, seq);
+    guest_wr<uint32_t>(rq + 0x470ULL, 0x16U);
+
+    uint64_t wp = guest_rd<uint64_t>(rq + 0x468ULL);
+    guest_wr<uint32_t>(wp, 0x16U); wp += 4ULL;
+    guest_wr<uint64_t>(wp, tex);   wp += 8ULL;
+    guest_wr<uint32_t>(wp, mip);   wp += 4ULL;
+    guest_wr<uint32_t>(wp, mip_bytes); wp += 4ULL;
+    guest_wr<uint32_t>(wp, use_inline ? 1U : 0U); wp += 4ULL;
+    wp = (wp + 7ULL) & ~7ULL;
+    if (use_inline) {
+        __builtin_memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(wp)),
+                         reinterpret_cast<const void *>(static_cast<uintptr_t>(data)),
+                         mip_bytes);
+        wp += (static_cast<uint64_t>(mip_bytes) + 7ULL) & ~7ULL;
+    } else {
+        guest_wr<uint64_t>(wp, data);
+        wp += 8ULL;
+    }
+
+    const uint64_t q_end = guest_rd<uint64_t>(rq + 0x418ULL);
+    guest_wr<uint64_t>(rq + 0x468ULL, wp);
+    guest_wr<uint64_t>(rq + 0x460ULL, wp);
+    a64_raw_mutex_unlock(mutex_addr);
+    rq_wake_if_sleeping();
+
+    if (!use_inline || __builtin_expect((wp + 0x400ULL) > q_end, 0)) {
+        a64_stlr<uint8_t>(rq + 0x428ULL, 1U);
+        rq_wake_if_sleeping();
+        ctx->x[0] = guest_rd<uint64_t>(g_recomp_game_base + 0xd13aa0ULL);
+        recomp_g_7d5260(ctx);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * 6. Phase 2: Persistent-Mapped Streaming VBO/IBO Ring, Dynamic Buffer Hints,
+ *    and Native CRealTimeShadowManager::Update (inline sort + cadence)
+ * -------------------------------------------------------------------------- */
+
+static inline uint64_t rq_get_data_inline(uint64_t &rp, uint32_t size) {
+    const uint64_t data = (rp + 7ULL) & ~7ULL;
+    rp = data + (static_cast<uint64_t>(size + 7U) & ~7ULL);
+    return data;
+}
+
+// _Z31RQ_Command_rqVertexBufferUpdateRPc @ 0x78fe28
+// Uses GL_DYNAMIC_DRAW (0x88e8) instead of GL_STATIC_DRAW (0x88e4) so Mesa Iris
+// uses fast buffer-orphaning / streaming upload paths on mutable VBO updates.
+A64_RECOMP_FN void recomp_g_78fe28(A64Ctx * __restrict ctx) {
+    const uint64_t rp_ptr = ctx->x[0];
+    if (!ptr_valid(rp_ptr)) return;
+
+    uint64_t rp = guest_rd<uint64_t>(rp_ptr);
+    const uint64_t vb = guest_rd<uint64_t>(rp);
+    const uint32_t size = guest_rd<uint32_t>(rp + 8ULL);
+    rp += 12ULL;
+    if (size == 0U) {
+        guest_wr<uint64_t>(rp_ptr, rp);
+        return;
+    }
+
+    const uint64_t data = rq_get_data_inline(rp, size);
+    guest_wr<uint64_t>(rp_ptr, rp);
+    if (ptr_valid(vb))
+        guest_wr<uint32_t>(vb + 8ULL, size);
+    gtasa_glBufferData(0x8892U /* GL_ARRAY_BUFFER */,
+                       static_cast<intptr_t>(size),
+                       reinterpret_cast<const void *>(static_cast<uintptr_t>(data)),
+                       0x88e8U /* GL_DYNAMIC_DRAW */);
+}
+
+// _Z28RQ_Command_rqVertexBufferCPURPc @ 0x78fe88
+// Streams immediate-mode CPU vertex batches into a 4 MB persistent-coherent VBO
+// ring so Mesa Iris avoids per-draw client-array memcpy & temp BO allocations.
+A64_RECOMP_FN void recomp_g_78fe88(A64Ctx * __restrict ctx) {
+    const uint64_t rp_ptr = ctx->x[0];
+    if (!ptr_valid(rp_ptr)) return;
+
+    uint64_t rp = guest_rd<uint64_t>(rp_ptr);
+    const uint32_t size = guest_rd<uint32_t>(rp);
+    rp += 4ULL;
+    const uint64_t data = rq_get_data_inline(rp, size);
+    guest_wr<uint64_t>(rp_ptr, rp);
+
+    const uintptr_t ring_off = gtasa_gl_stream_vb_upload(
+        reinterpret_cast<const void *>(static_cast<uintptr_t>(data)), size);
+
+    const uint64_t vb_data_slot = guest_rd<uint64_t>(g_recomp_game_base + 0x83ea00ULL);
+    const uint64_t vb_size_slot = guest_rd<uint64_t>(g_recomp_game_base + 0x83ea10ULL);
+    if (ptr_valid(vb_data_slot))
+        guest_wr<uint64_t>(vb_data_slot, ring_off ? static_cast<uint64_t>(ring_off) : data);
+    if (ptr_valid(vb_size_slot))
+        guest_wr<uint32_t>(vb_size_slot, size);
+}
+
+// _Z30RQ_Command_rqIndexBufferUpdateRPc @ 0x790148
+// Uses GL_DYNAMIC_DRAW (0x88e8) instead of GL_STATIC_DRAW (0x88e4).
+A64_RECOMP_FN void recomp_g_790148(A64Ctx * __restrict ctx) {
+    const uint64_t rp_ptr = ctx->x[0];
+    if (!ptr_valid(rp_ptr)) return;
+
+    uint64_t rp = guest_rd<uint64_t>(rp_ptr);
+    const uint64_t ib = guest_rd<uint64_t>(rp);
+    const uint32_t size = guest_rd<uint32_t>(rp + 8ULL);
+    rp += 12ULL;
+    if (size == 0U) {
+        guest_wr<uint64_t>(rp_ptr, rp);
+        return;
+    }
+
+    const uint64_t data = rq_get_data_inline(rp, size);
+    guest_wr<uint64_t>(rp_ptr, rp);
+    if (ptr_valid(ib))
+        guest_wr<uint32_t>(ib + 0xcULL, size);
+    gtasa_glBufferData(0x8893U /* GL_ELEMENT_ARRAY_BUFFER */,
+                       static_cast<intptr_t>(size),
+                       reinterpret_cast<const void *>(static_cast<uintptr_t>(data)),
+                       0x88e8U /* GL_DYNAMIC_DRAW */);
+}
+
+// _Z27RQ_Command_rqIndexBufferCPURPc @ 0x7901a8
+// Streams immediate-mode CPU index batches into a 1 MB persistent-coherent IBO ring.
+A64_RECOMP_FN void recomp_g_7901a8(A64Ctx * __restrict ctx) {
+    const uint64_t rp_ptr = ctx->x[0];
+    if (!ptr_valid(rp_ptr)) return;
+
+    uint64_t rp = guest_rd<uint64_t>(rp_ptr);
+    const uint32_t size = guest_rd<uint32_t>(rp);
+    rp += 4ULL;
+    const uint64_t data = rq_get_data_inline(rp, size);
+    guest_wr<uint64_t>(rp_ptr, rp);
+
+    const uintptr_t ring_off = gtasa_gl_stream_ib_upload(
+        reinterpret_cast<const void *>(static_cast<uintptr_t>(data)), size);
+
+    const uint64_t ib_data_slot = guest_rd<uint64_t>(g_recomp_game_base + 0x83ea28ULL);
+    const uint64_t ib_size_slot = guest_rd<uint64_t>(g_recomp_game_base + 0x83ea38ULL);
+    if (ptr_valid(ib_data_slot))
+        guest_wr<uint64_t>(ib_data_slot, ring_off ? static_cast<uint64_t>(ring_off) : data);
+    if (ptr_valid(ib_size_slot))
+        guest_wr<uint32_t>(ib_size_slot, size);
+}
+
+// _ZN22CRealTimeShadowManager6UpdateEv @ 0x5e5d34
+// Replaces libc qsort + guest_compar_trampoline (ARM64 dispatch per comparison!)
+// with a zero-overhead inline insertion sort on the 39 shadow slots, and supports
+// optional staggered NPC/vehicle RTT cadence via g_cfg_rt_shadow_interval while
+// always updating player shadow (slot 0), newly fading-in shadows, and any slot
+// whose assigned shadow camera changed.
+A64_RECOMP_FN void recomp_g_5e5d34(A64Ctx * __restrict ctx) {
+    const uint64_t mgr = ctx->x[0];
+    if (!ptr_valid(mgr)) return;
+
+    const uint64_t ms = guest_rd<uint64_t>(g_recomp_game_base + 0x8373d0ULL);
+    if (!ptr_valid(ms) || guest_rd<uint32_t>(ms + 0xd8ULL) == 0U)
+        return;
+
+    uint64_t slots[40];
+    uint64_t cams[40] = {};
+    int cHi = 0, cMed = 4, c16 = 12;
+
+    for (int i = 0; i < 40; ++i) {
+        const uint64_t slot = guest_rd<uint64_t>(mgr + 0x08ULL + static_cast<uint64_t>(i) * 8ULL);
+        slots[i] = slot;
+        if (!ptr_valid(slot)) continue;
+        const uint64_t cam = guest_rd<uint64_t>(slot + 0x10ULL);
+        if (!ptr_valid(cam)) continue;
+        const uint64_t rcam = guest_rd<uint64_t>(cam + 0x00ULL);
+        const uint64_t fb   = ptr_valid(rcam) ? guest_rd<uint64_t>(rcam + 0x80ULL) : 0ULL;
+        const int32_t  w    = ptr_valid(fb)   ? guest_rd<int32_t>(fb + 0x18ULL) : 0;
+        if (w == 0x10) {
+            if (c16 < 40) cams[c16++] = cam;
+        } else if (w < 0x101) {
+            if (cMed < 40) cams[cMed++] = cam;
+        } else {
+            if (cHi < 40) cams[cHi++] = cam;
+        }
+    }
+
+    /* Inline insertion sort of slots[1..39] by squared distance from TheCamera */
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+    const uint64_t the_cam = guest_rd<uint64_t>(g_recomp_game_base + 0x837360ULL);
+    if (ptr_valid(the_cam)) {
+        const uint64_t cmat = guest_rd<uint64_t>(the_cam + 0x18ULL);
+        const uint64_t cpos = ptr_valid(cmat) ? (cmat + 0x30ULL) : (the_cam + 0x08ULL);
+        cx = guest_rd<float>(cpos + 0ULL);
+        cy = guest_rd<float>(cpos + 4ULL);
+        cz = guest_rd<float>(cpos + 8ULL);
+    }
+
+    float dists[40];
+    dists[0] = 0.0f;
+    for (int i = 1; i < 40; ++i) {
+        const uint64_t owner = ptr_valid(slots[i]) ? guest_rd<uint64_t>(slots[i] + 0x00ULL) : 0ULL;
+        if (!ptr_valid(owner)) {
+            dists[i] = std::numeric_limits<float>::infinity();
+        } else {
+            const uint64_t omat = guest_rd<uint64_t>(owner + 0x18ULL);
+            const uint64_t opos = ptr_valid(omat) ? (omat + 0x30ULL) : (owner + 0x08ULL);
+            const float dx = cx - guest_rd<float>(opos + 0ULL);
+            const float dy = cy - guest_rd<float>(opos + 4ULL);
+            const float dz = cz - guest_rd<float>(opos + 8ULL);
+            dists[i] = std::fma(dz, dz, std::fma(dx, dx, dy * dy));
+        }
+    }
+
+    for (int i = 2; i < 40; ++i) {
+        const uint64_t key_slot = slots[i];
+        const float key_dist = dists[i];
+        int j = i - 1;
+        while (j >= 1 && dists[j] > key_dist) {
+            slots[j + 1] = slots[j];
+            dists[j + 1] = dists[j];
+            --j;
+        }
+        slots[j + 1] = key_slot;
+        dists[j + 1] = key_dist;
+    }
+
+    uint64_t prev_cam[40];
+    for (int i = 0; i < 40; ++i) {
+        if (i >= 1)
+            guest_wr<uint64_t>(mgr + 0x08ULL + static_cast<uint64_t>(i) * 8ULL, slots[i]);
+        prev_cam[i] = ptr_valid(slots[i]) ? guest_rd<uint64_t>(slots[i] + 0x10ULL) : 0ULL;
+    }
+
+    /* Pass 1: allocate up to 4 high-res shadow cameras to vehicles (type == 2) */
+    int k = 0;
+    for (int i = 0; i < 40; ++i) {
+        const uint64_t slot = slots[i];
+        if (!ptr_valid(slot)) continue;
+        const uint64_t owner = guest_rd<uint64_t>(slot + 0x00ULL);
+        uint64_t assigned = 0ULL;
+        if (ptr_valid(owner)) {
+            const uint32_t etype = static_cast<uint32_t>(guest_rd<uint8_t>(owner + 0x5aULL)) & 7U;
+            if (etype == 2U && k < 4)
+                assigned = cams[k++];
+        }
+        guest_wr<uint64_t>(slot + 0x10ULL, assigned);
+    }
+
+    /* Pass 2: assign remaining cameras in distance order */
+    for (int i = 0; i < 40; ++i) {
+        const uint64_t slot = slots[i];
+        if (!ptr_valid(slot)) continue;
+        if (guest_rd<uint64_t>(slot + 0x10ULL) == 0ULL)
+            guest_wr<uint64_t>(slot + 0x10ULL, (k < 40) ? cams[k++] : 0ULL);
+    }
+
+    const uint64_t tc_idx_ptr = guest_rd<uint64_t>(g_recomp_game_base + 0x83a7b8ULL);
+    const uint64_t tc_0 = guest_rd<uint64_t>(g_recomp_game_base + 0x83a810ULL);
+    const uint64_t tc_1 = guest_rd<uint64_t>(g_recomp_game_base + 0x83a818ULL);
+    const uint64_t tc_2 = guest_rd<uint64_t>(g_recomp_game_base + 0x83a7f0ULL);
+    const uint64_t tc_3 = guest_rd<uint64_t>(g_recomp_game_base + 0x83a7f8ULL);
+    const uint64_t tc_4 = guest_rd<uint64_t>(g_recomp_game_base + 0x83a800ULL);
+    const uint64_t tc_5 = guest_rd<uint64_t>(g_recomp_game_base + 0x83a808ULL);
+
+    const int max_slots = (g_cfg_max_rt_shadows > 0) ? g_cfg_max_rt_shadows : 1;
+    const int interval  = (g_cfg_rt_shadow_interval > 1) ? g_cfg_rt_shadow_interval : 1;
+    static uint32_t s_shadow_frame = 0;
+    const uint32_t cur_frame = ++s_shadow_frame;
+
+    guest_wr<uint8_t>(mgr + 0x148ULL, 1U);
+
+    for (int i = 0; i < 40; ++i) {
+        const uint64_t slot = guest_rd<uint64_t>(mgr + 0x08ULL + static_cast<uint64_t>(i) * 8ULL);
+        if (!ptr_valid(slot)) continue;
+        const uint64_t owner = guest_rd<uint64_t>(slot + 0x00ULL);
+        if (!ptr_valid(owner)) continue;
+
+        const int32_t inten = static_cast<int32_t>(static_cast<int8_t>(guest_rd<uint8_t>(slot + 0x09ULL)));
+        const uint8_t req   = guest_rd<uint8_t>(slot + 0x08ULL);
+        const int32_t dec   = (inten > 10) ? (inten - 10) : 0;
+        const int32_t inc   = (inten < 90) ? (inten + 10) : 100;
+        const int32_t new_inten = (req != 0U && i < max_slots) ? inc : dec;
+        guest_wr<uint8_t>(slot + 0x09ULL, static_cast<uint8_t>(new_inten));
+
+        if (new_inten == 0) {
+            if (guest_rd<uint8_t>(mgr + 0x00ULL) != 0U) {
+                guest_wr<uint64_t>(owner + 0x190ULL, 0ULL);
+                guest_wr<uint64_t>(slot + 0x00ULL, 0ULL);
+            }
+            continue;
+        }
+
+        const uint64_t cur_cam = guest_rd<uint64_t>(slot + 0x10ULL);
+        if (cur_cam == 0ULL) continue;
+
+        const uint32_t idx = ptr_valid(tc_idx_ptr) ? guest_rd<uint32_t>(tc_idx_ptr) : 0U;
+        const uint64_t off = static_cast<uint64_t>(idx) << 2;
+        ctx->x[0] = owner;
+        ctx->v[0].u128 = 0; ctx->v[0].f32[0] = guest_rd<float>(tc_0 + off);
+        ctx->v[1].u128 = 0; ctx->v[1].f32[0] = guest_rd<float>(tc_1 + off);
+        ctx->v[2].u128 = 0; ctx->v[2].f32[0] = guest_rd<float>(tc_2 + off);
+        ctx->v[3].u128 = 0; ctx->v[3].f32[0] = guest_rd<float>(tc_3 + off);
+        ctx->v[4].u128 = 0; ctx->v[4].f32[0] = guest_rd<float>(tc_4 + off);
+        ctx->v[5].u128 = 0; ctx->v[5].f32[0] = guest_rd<float>(tc_5 + off);
+        recomp_g_5e7bf4(ctx); /* CShadows::StoreRealTimeShadow */
+
+        if ((ctx->x[0] & 1ULL) != 0ULL) {
+            const bool cam_changed = (cur_cam != prev_cam[i]);
+            if (i == 0 || new_inten <= 20 || cam_changed || interval <= 1 ||
+                ((cur_frame + static_cast<uint32_t>(i)) % static_cast<uint32_t>(interval)) == 0U) {
+                ctx->x[0] = guest_rd<uint64_t>(mgr + 0x08ULL + static_cast<uint64_t>(i) * 8ULL);
+                recomp_g_5e56e8(ctx); /* CRealTimeShadow::Update */
+            }
+        }
+    }
+
+    guest_wr<uint8_t>(mgr + 0x148ULL, 0U);
+    for (int i = 0; i < 40; ++i) {
+        const uint64_t slot = guest_rd<uint64_t>(mgr + 0x08ULL + static_cast<uint64_t>(i) * 8ULL);
+        if (ptr_valid(slot))
+            guest_wr<uint8_t>(slot + 0x08ULL, 0U);
     }
 }

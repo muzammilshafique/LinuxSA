@@ -47,6 +47,7 @@ L_78fe1c:
     gtasa_glBindBuffer((uint32_t)r0, (uint32_t)r1); ctx->sp = r_sp; ctx->x[0] = r0; ctx->x[1] = r1; ctx->x[29] = r29; ctx->x[30] = r30; return;
 }
 
+#if 0 // Native override in recomp_hot_kernels.cpp (GL_DYNAMIC_DRAW + persistent streaming VBO ring)
 // _Z31RQ_Command_rqVertexBufferUpdateRPc @ 0x78fe28 (96 bytes)
 A64_RECOMP_FN void recomp_g_78fe28(A64Ctx * __restrict ctx) {
     (void)ctx;
@@ -102,6 +103,7 @@ A64_RECOMP_FN void recomp_g_78fe88(A64Ctx * __restrict ctx) {
     { uint64_t _a = r_sp; uint64_t _v1 = a64_ld_raw<uint64_t>(_a); uint64_t _v2 = a64_ld_raw<uint64_t>(_a + 8); r_sp = (r_sp + (32LL)); r29 = (_v1); r30 = (_v2); }
     ctx->sp = r_sp; ctx->x[1] = r1; ctx->x[19] = r19; ctx->x[29] = r29; ctx->x[30] = r30; return;
 }
+#endif
 
 // _Z31RQ_Command_rqVertexBufferDeleteRPc @ 0x78fecc (80 bytes)
 A64_RECOMP_FN void recomp_g_78fecc(A64Ctx * __restrict ctx) {
@@ -349,6 +351,7 @@ L_790124:
     ctx->sp = r_sp; ctx->x[0] = r0; ctx->x[1] = r1; ctx->x[29] = r29; ctx->x[30] = r30; return;
 }
 
+#if 0 // Native override in recomp_hot_kernels.cpp (GL_DYNAMIC_DRAW + persistent streaming IBO ring)
 // _Z30RQ_Command_rqIndexBufferUpdateRPc @ 0x790148 (96 bytes)
 A64_RECOMP_FN void recomp_g_790148(A64Ctx * __restrict ctx) {
     (void)ctx;
@@ -404,6 +407,7 @@ A64_RECOMP_FN void recomp_g_7901a8(A64Ctx * __restrict ctx) {
     { uint64_t _a = r_sp; uint64_t _v1 = a64_ld_raw<uint64_t>(_a); uint64_t _v2 = a64_ld_raw<uint64_t>(_a + 8); r_sp = (r_sp + (32LL)); r29 = (_v1); r30 = (_v2); }
     ctx->sp = r_sp; ctx->x[1] = r1; ctx->x[19] = r19; ctx->x[29] = r29; ctx->x[30] = r30; return;
 }
+#endif
 
 // _Z30RQ_Command_rqIndexBufferDeleteRPc @ 0x7901ec (80 bytes)
 A64_RECOMP_FN void recomp_g_7901ec(A64Ctx * __restrict ctx) {
@@ -5618,6 +5622,7 @@ A64_RECOMP_FN void recomp_g_794d98(A64Ctx * __restrict ctx) {
     a64_raw_free(r0); ctx->sp = r_sp; ctx->x[0] = r0; ctx->x[1] = r1; ctx->x[19] = r19; ctx->x[29] = r29; ctx->x[30] = r30; return;
 }
 
+#if 0 /* Overridden natively in recomp_hot_kernels.cpp (async inline mip upload, no mid-frame Flush) */
 // _ZN10ES2Texture9UploadMipEjPKv @ 0x794dc0 (300 bytes)
 A64_RECOMP_FN void recomp_g_794dc0(A64Ctx * __restrict ctx) {
     (void)ctx;
@@ -5701,6 +5706,7 @@ L_794ee8:
     ctx->sp = r_sp; ctx->x[0] = r0; ctx->x[1] = r1; ctx->x[2] = r2; ctx->x[3] = r3; ctx->x[8] = r8; recomp_call_got(ctx, g_recomp_game_base, 0x83ee18ULL); r0 = ctx->x[0]; r1 = ctx->x[1]; r2 = ctx->x[2]; r3 = ctx->x[3];
     ctx->sp = r_sp; ctx->x[0] = r0; ctx->x[1] = r1; ctx->x[2] = r2; ctx->x[3] = r3; ctx->x[19] = r19; ctx->x[20] = r20; ctx->x[21] = r21; ctx->x[29] = r29; ctx->x[30] = r30;
 }
+#endif
 
 // _ZN10ES2Texture6SelectEj @ 0x794eec (232 bytes)
 A64_RECOMP_FN void recomp_g_794eec(A64Ctx * __restrict ctx) {

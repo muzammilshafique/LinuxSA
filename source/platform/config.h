@@ -87,6 +87,8 @@ typedef struct {
   int trilinear_filter;
   int show_fps;
   int fps_cap_30;
+  int fps_unlock_menu; // 1 = unlock to 60 FPS in main/pause menus even when fps_cap_30 is enabled
+  float render_scale;  // 3D AltRenderTarget internal resolution scale (1.0 = native 100%, 0.5..1.0; HUD stays native)
   float mouse_sensitivity;
   int mouse_invert_y;
   int prompt_type;
@@ -118,6 +120,7 @@ typedef struct {
   int reflection_update_interval; // 1 = every frame (stock), 2+ = update car sphere-map every N frames (1..8)
   int fast_postfx;                // 1 = built-in 1-tap color grading (skip 5-tap blur), 0 = stock
   int max_rt_shadows;             // Max simultaneous real-time shadow RTT slots (1..12, stock 12)
+  int rt_shadow_update_interval;  // Non-player RT shadow update interval (1 = every frame, 2..4 = staggered for 5W TDP)
 
   // Draw distance & Remaster horizon fixes (Phase 2, 3 & 4)
   int fix_horizon_fog;            // 1 = fix Remaster straight-line horizon cutoff (fog clamp 0.90->1.00 + sky cap), 0 = stock

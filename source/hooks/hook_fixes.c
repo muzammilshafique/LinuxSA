@@ -12,6 +12,8 @@ extern int g_cfg_ps2_corona_rotation __attribute__((weak));
 extern int g_cfg_reflection_interval __attribute__((weak));
 extern int g_cfg_fast_postfx __attribute__((weak));
 extern int g_cfg_max_rt_shadows __attribute__((weak));
+extern int g_cfg_rt_shadow_interval __attribute__((weak));
+extern float g_cfg_render_scale __attribute__((weak));
 extern int g_cfg_fix_horizon_fog __attribute__((weak));
 extern float g_cfg_building_lod_scale __attribute__((weak));
 extern float g_cfg_detail_scan_dist __attribute__((weak));
@@ -1762,6 +1764,16 @@ void hook_fixes_install(void) {
   if (&g_cfg_max_rt_shadows) {
     int v = config.max_rt_shadows;
     g_cfg_max_rt_shadows = (v < 1) ? 1 : (v > 12 ? 12 : v);
+  }
+  if (&g_cfg_rt_shadow_interval) {
+    int v = config.rt_shadow_update_interval;
+    g_cfg_rt_shadow_interval = (v < 1) ? 1 : (v > 4 ? 4 : v);
+  }
+  if (&g_cfg_render_scale) {
+    float s = config.render_scale;
+    if (!(s >= 0.5f)) s = 0.5f;
+    if (s > 1.0f) s = 1.0f;
+    g_cfg_render_scale = s;
   }
   if (&g_cfg_fix_horizon_fog)
     g_cfg_fix_horizon_fog = config.fix_horizon_fog ? 1 : 0;

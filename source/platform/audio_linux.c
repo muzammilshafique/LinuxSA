@@ -22,8 +22,12 @@ typedef struct AudioDevice {
 static AudioDevice *devices;
 static pthread_mutex_t devices_mutex = PTHREAD_MUTEX_INITIALIZER;
 static atomic_uint_fast64_t mixed_frames, nonzero_frames;
+static atomic_int g_audio_debug_stats = 0;
 
 bool linux_audio_init(void) {
+  atomic_store_explicit(&g_audio_debug_stats,
+                        getenv("GTASA_AUDIO_DEBUG") != NULL ? 1 : 0,
+                        memory_order_relaxed);
   if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
     fprintf(stderr, "audio: SDL initialization failed: %s\n", SDL_GetError());
     return false;
@@ -33,6 +37,7 @@ bool linux_audio_init(void) {
 }
 
 void linux_audio_get_stats(uint64_t *frames, uint64_t *nonzero) {
+  atomic_store_explicit(&g_audio_debug_stats, 1, memory_order_relaxed);
   *frames = atomic_load_explicit(&mixed_frames, memory_order_relaxed);
   *nonzero = atomic_load_explicit(&nonzero_frames, memory_order_relaxed);
 }
@@ -48,15 +53,17 @@ static void SDLCALL mix_audio(void *userdata, SDL_AudioStream *stream,
     if (additional_amount % frame_bytes) frames++;
     if (frames > MIX_FRAMES) frames = MIX_FRAMES;
     audio->render(audio->device, samples, frames);
-    uint64_t nonzero = 0;
-    for (int i = 0; i < frames; i++) {
-      float left = samples[i * 2], right = samples[i * 2 + 1];
-      if (left > 0.00001f || left < -0.00001f ||
-          right > 0.00001f || right < -0.00001f) nonzero++;
-    }
     if (!SDL_PutAudioStreamData(stream, samples, frames * frame_bytes)) return;
-    atomic_fetch_add_explicit(&mixed_frames, frames, memory_order_relaxed);
-    atomic_fetch_add_explicit(&nonzero_frames, nonzero, memory_order_relaxed);
+    if (__builtin_expect(atomic_load_explicit(&g_audio_debug_stats, memory_order_relaxed), 0)) {
+      uint64_t nonzero = 0;
+      for (int i = 0; i < frames; i++) {
+        float left = samples[i * 2], right = samples[i * 2 + 1];
+        if (left > 0.00001f || left < -0.00001f ||
+            right > 0.00001f || right < -0.00001f) nonzero++;
+      }
+      atomic_fetch_add_explicit(&mixed_frames, frames, memory_order_relaxed);
+      atomic_fetch_add_explicit(&nonzero_frames, nonzero, memory_order_relaxed);
+    }
     additional_amount -= frames * frame_bytes;
   }
 }

@@ -31667,10 +31667,10 @@ A64_RECOMP_FN void recomp_g_5f39b4(A64Ctx * __restrict ctx) {
     { uint64_t _a = (ctx->x[19] + 0x3d0ULL); uint64_t _v = a64_ld_raw<uint64_t>(_a); ctx->x[19] = (_v); }
     { uint64_t _a = (ctx->x[29] + (-16LL)); a64_st_raw<uint64_t>(_a, ctx->x[8]); }
     { uint64_t _a = (ctx->x[19] + 0x128ULL); uint32_t _v = a64_ld<uint32_t>(_a); ctx->x[8] = (uint64_t)(uint32_t)(_v); }
-    if (((int32_t)((uint32_t)ctx->x[8]) < (int32_t)(0x2U))) goto L_5f3be4;
+    if (g_cfg_ps2_car_reflections || ((int32_t)((uint32_t)ctx->x[8]) < (int32_t)(0x2U))) goto L_5f3be4;
     recomp_g_5f3458(ctx);
     { uint64_t _a = (ctx->x[19] + 0x128ULL); uint32_t _v = a64_ld<uint32_t>(_a); ctx->x[8] = (uint64_t)(uint32_t)(_v); }
-    if (((int32_t)((uint32_t)ctx->x[8]) < (int32_t)(0x2U))) goto L_5f3be4;
+    if (g_cfg_ps2_car_reflections || ((int32_t)((uint32_t)ctx->x[8]) < (int32_t)(0x2U))) goto L_5f3be4;
     ctx->x[0] = (uint64_t)(uint32_t)(0xffffffffU);
     recomp_g_4af7d4(ctx);
     if (ctx->x[0] == 0) goto L_5f3be4;
@@ -31843,7 +31843,7 @@ A64_RECOMP_FN void recomp_g_5f3c58(A64Ctx * __restrict ctx) {
     { uint64_t _a = (r8 + 0x128ULL); uint32_t _v = a64_ld<uint32_t>(_a); r8 = (uint64_t)(uint32_t)(_v); }
     (void)(fl.subs64(r9, 0x0ULL));
     if (fl.cond(1)) { fl.subs32((uint32_t)r8, 2U); } else { fl.set_nzcv4(8); }
-    if (fl.cond(10)) goto L_5f3cac;
+    if (!g_cfg_ps2_car_reflections && fl.cond(10)) goto L_5f3cac;
     { uint64_t _a = (r_sp + (64LL)); uint64_t _v1 = a64_ld_raw<uint64_t>(_a); uint64_t _v2 = a64_ld_raw<uint64_t>(_a + 8); r20 = (_v1); r19 = (_v2); }
     { uint64_t _a = (r_sp + (48LL)); uint64_t _v1 = a64_ld_raw<uint64_t>(_a); uint64_t _v2 = a64_ld_raw<uint64_t>(_a + 8); r29 = (_v1); r30 = (_v2); }
     { uint64_t _a = (r_sp + (32LL)); A64VReg _v1 = a64_ld_v64_raw(_a); A64VReg _v2 = a64_ld_v64_raw(_a + 8); v9 = _v1; v8 = _v2; }

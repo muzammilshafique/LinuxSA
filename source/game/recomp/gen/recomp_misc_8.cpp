@@ -22574,6 +22574,16 @@ A64_RECOMP_FN void recomp_g_73a014(A64Ctx * __restrict ctx) {
     uint64_t r_sp = ctx->sp;
     uint64_t r_tp = ctx->tpidr_el0;
     uint64_t r0 = ctx->x[0], r1 = ctx->x[1], r2 = ctx->x[2], r3 = ctx->x[3], r8, r9, r19 = ctx->x[19], r20 = ctx->x[20], r21 = ctx->x[21], r22 = ctx->x[22], r23 = ctx->x[23], r24 = ctx->x[24], r25 = ctx->x[25], r26 = ctx->x[26], r29 = ctx->x[29], r30 = ctx->x[30];
+    if ((uint32_t)r0 != 0U && (uint32_t)r1 != 0U && g_cfg_render_scale < 0.999f) {
+        float _s = g_cfg_render_scale;
+        if (_s < 0.5f) _s = 0.5f;
+        uint32_t _sw = (uint32_t)((float)(uint32_t)r0 * _s + 0.5f);
+        uint32_t _sh = (uint32_t)((float)(uint32_t)r1 * _s + 0.5f);
+        _sw = (_sw + 3U) & ~3U; if (_sw < 320U) _sw = 320U;
+        _sh = (_sh + 3U) & ~3U; if (_sh < 180U) _sh = 180U;
+        r0 = (uint64_t)_sw;
+        r1 = (uint64_t)_sh;
+    }
     A64VReg v0 = ctx->v[0];
     r_sp = ((r_sp - 0x70ULL));
     { uint64_t _a = (r_sp + (32LL)); a64_st_raw<uint64_t>(_a, r29); a64_st_raw<uint64_t>(_a + 8, r30); }

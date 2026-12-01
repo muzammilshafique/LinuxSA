@@ -193,6 +193,24 @@ static void check_data(void) {
   }
 }
 
+static int g_display_is_60hz = 0;
+
+/* Authoritative MobileMenu active check (matches Idle() @ 0x498f20):
+ * gMobileMenu GOT at game_base + 0x8373f0 -> num_screens (+0x24) or
+ * pending_screen (+0x30) is non-zero whenever main/pause/options/map menu
+ * is open. */
+static inline bool game_is_menu_active(void) {
+  uintptr_t base = (uintptr_t)game_mod.load_virtbase;
+  if (__builtin_expect(base < 0x10000ULL, 0))
+    return false;
+  uintptr_t the_menu = *(const uintptr_t *)(base + 0x8373f0ULL);
+  if (__builtin_expect(the_menu < 0x10000ULL, 0))
+    return false;
+  uint32_t num_screens = *(const uint32_t *)(the_menu + 0x24ULL);
+  uintptr_t pending_screen = *(const uintptr_t *)(the_menu + 0x30ULL);
+  return (num_screens != 0U) || (pending_screen != 0ULL);
+}
+
 static int make_window(SDL_Window **window, SDL_GLContext *context) {
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
     fatal_error("SDL_Init failed: %s", SDL_GetError());
@@ -211,11 +229,13 @@ static int make_window(SDL_Window **window, SDL_GLContext *context) {
 
   int w = config.screen_width > 0 ? config.screen_width : 1280;
   int h = config.screen_height > 0 ? config.screen_height : 720;
-  if (config.fullscreen &&
-      (config.screen_width <= 0 || config.screen_height <= 0)) {
-    const SDL_DisplayMode *dm =
-        SDL_GetCurrentDisplayMode(SDL_GetPrimaryDisplay());
-    if (dm) {
+  const SDL_DisplayMode *dm =
+      SDL_GetCurrentDisplayMode(SDL_GetPrimaryDisplay());
+  if (dm) {
+    if (dm->refresh_rate >= 55.0f && dm->refresh_rate <= 65.0f)
+      g_display_is_60hz = 1;
+    if (config.fullscreen &&
+        (config.screen_width <= 0 || config.screen_height <= 0)) {
       w = dm->w;
       h = dm->h;
     }
@@ -243,11 +263,14 @@ static int make_window(SDL_Window **window, SDL_GLContext *context) {
   if (config.vsync) {
     /* Prefer adaptive VSync (-1) so occasional frames slightly over 16.6ms
      * don't hard-drop 60->30 FPS; fall back to standard VSync (1) if
-     * unsupported. */
+     * unsupported. Gameplay 30 FPS half-refresh (interval 2) is applied
+     * dynamically on the GL thread when exiting menus. */
     if (!SDL_GL_SetSwapInterval(-1))
       SDL_GL_SetSwapInterval(1);
+    linux_set_desired_swap_interval(1);
   } else {
     SDL_GL_SetSwapInterval(0);
+    linux_set_desired_swap_interval(0);
   }
   debugPrintf("SDL3: drawable=%dx%d (fullscreen=%d, vsync=%d)\n", screen_width,
               screen_height, config.fullscreen, config.vsync);
@@ -559,8 +582,9 @@ int main(void) {
   if (linux_input_init(&game_mod) < 0)
     fatal_error("Could not initialize the native SDL gamepad interface");
 
-  uint64_t target_frame_ns = config.fps_cap_30 ? 33333333ULL : 16666667ULL;
-  float default_dt = config.fps_cap_30 ? (1.0f / 30.0f) : (1.0f / 60.0f);
+  bool cap_30_active = config.fps_cap_30 != 0;
+  uint64_t target_frame_ns = cap_30_active ? 33333333ULL : 16666667ULL;
+  float default_dt = cap_30_active ? (1.0f / 30.0f) : (1.0f / 60.0f);
   const char *profile_env = getenv("GTASA_FRAME_PROFILE");
   const int profile_enabled =
       (profile_env && *profile_env && strcmp(profile_env, "0") != 0) ? 1 : 0;
@@ -583,10 +607,11 @@ int main(void) {
       const char *m_glt = getenv("MESA_GLTHREAD");
       const char *m_gal = getenv("GALLIUM_THREAD");
       fprintf(stderr,
-              "frame-profile: enabled (fps_cap_30=%d vsync=%d show_fps=%d "
-              "MESA_GLTHREAD=%s GALLIUM_THREAD=%s draw=%.2f lod=%.2f tree=%.0f "
-              "veh=%.2f)\n",
-              config.fps_cap_30, config.vsync, config.show_fps,
+              "frame-profile: enabled (fps_cap_30=%d unlock_menu=%d vsync=%d "
+              "render_scale=%.2f show_fps=%d MESA_GLTHREAD=%s "
+              "GALLIUM_THREAD=%s draw=%.2f lod=%.2f tree=%.0f veh=%.2f)\n",
+              config.fps_cap_30, config.fps_unlock_menu, config.vsync,
+              config.render_scale, config.show_fps,
               m_glt ? m_glt : "unset", m_gal ? m_gal : "unset",
               config.draw_distance_scale, config.building_lod_scale,
               config.tree_draw_distance, config.vehicle_spawn_scale);
@@ -600,6 +625,26 @@ int main(void) {
   const char *test_color = getenv("GTASA_TEST_COLOR");
   while (!jni_quit_requested) {
     uint64_t frame_start_ns = monotonic_now_ns();
+    /* Dynamic 30 FPS gameplay / 60 FPS menu pacing:
+     * When fps_cap_30=1 and fps_unlock_menu=1, unlock to 60 FPS while
+     * navigating main/pause/options menus and lock to 30 FPS in gameplay
+     * (using half-refresh SwapInterval=2 on 60 Hz displays when VSync is on). */
+    bool menu_open = (!s_use_native_fallback) && config.fps_unlock_menu &&
+                     game_is_menu_active();
+    bool new_cap_30 = (config.fps_cap_30 != 0) && !menu_open;
+    if (__builtin_expect(new_cap_30 != cap_30_active, 0)) {
+      cap_30_active = new_cap_30;
+      target_frame_ns = cap_30_active ? 33333333ULL : 16666667ULL;
+      default_dt = cap_30_active ? (1.0f / 30.0f) : (1.0f / 60.0f);
+      next_frame_ns = frame_start_ns + target_frame_ns;
+      if (config.vsync) {
+        linux_set_desired_swap_interval(
+            (cap_30_active && g_display_is_60hz) ? 2 : 1);
+      }
+    } else if (__builtin_expect(frames == 0 && config.vsync, 0)) {
+      linux_set_desired_swap_interval(
+          (cap_30_active && g_display_is_60hz) ? 2 : 1);
+    }
     pump_events(window);
     linux_input_update();
     dispatch_jni_callbacks();
@@ -673,14 +718,17 @@ int main(void) {
       cpu_profile_periodic_report(frame_end_ns);
     }
     /* Zero-spin drift-free monotonic deadline pacing (ideal for 5W laptop TDP):
-     * - For 30 FPS cap or VSync-off 60 FPS cap: sleep directly until the
-     * absolute CLOCK_MONOTONIC deadline with zero busy-wait so the CPU enters
-     * deep C-states and hands remaining package power headroom to Intel UHD
-     * Graphics.
-     * - When VSync is ON and 60 FPS is targeted, avoid double-sleeping on top
-     * of EGL swap interval (only throttle if the frame ran unrealistically fast
-     * < 8ms). */
-    if (config.fps_cap_30 || !config.vsync || elapsed_ns < 8000000ULL) {
+     * - During 30 FPS gameplay: if hardware half-refresh VSync (interval 2)
+     *   already paced the frame (>= 28 ms), stay locked to vblank without
+     *   double-sleeping; otherwise sleep cleanly via CLOCK_MONOTONIC until
+     *   next_frame_ns so the CPU enters deep PC6-PC8 C-states.
+     * - During 60 FPS menu or fps_cap_30=0: avoid double-sleeping on top of
+     *   interval-1 VSync unless the frame ran unrealistically fast (< 8 ms). */
+    bool hw_paced_30 = cap_30_active && config.vsync &&
+                       linux_get_applied_swap_interval() == 2 &&
+                       elapsed_ns >= 28000000ULL;
+    if ((cap_30_active && !hw_paced_30) || !config.vsync ||
+        elapsed_ns < 8000000ULL) {
       uint64_t cur = monotonic_now_ns();
       if (cur < next_frame_ns) {
         sleep_until_monotonic_ns(next_frame_ns);

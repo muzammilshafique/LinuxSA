@@ -42,6 +42,9 @@ int main(void) {
   // Verify ctrl_q_quit defaults to 0 and Phase 1/2/3/4 performance & visibility options default safely
   assert(read_config(test_conf) == 0);
   assert(config.ctrl_q_quit == 0);
+  assert(config.fps_unlock_menu == 1);
+  assert(config.render_scale == 1.0f);
+  assert(config.rt_shadow_update_interval == 1);
   assert(config.reflection_update_interval == 1);
   assert(config.fast_postfx == 1);
   assert(config.max_rt_shadows == 8);
@@ -103,6 +106,9 @@ int main(void) {
   assert(f_cq != NULL);
   fputs(
     "ctrl_q_quit 1\n"
+    "fps_unlock_menu 0\n"
+    "render_scale 0.75\n"
+    "rt_shadow_update_interval 2\n"
     "reflection_update_interval 3\n"
     "fast_postfx 0\n"
     "max_rt_shadows 6\n"
@@ -123,6 +129,9 @@ int main(void) {
   fclose(f_cq);
   assert(read_config(test_conf) == 0);
   assert(config.ctrl_q_quit == 1);
+  assert(config.fps_unlock_menu == 0);
+  assert(config.render_scale == 0.75f);
+  assert(config.rt_shadow_update_interval == 2);
   assert(config.reflection_update_interval == 3);
   assert(config.fast_postfx == 0);
   assert(config.max_rt_shadows == 6);
@@ -141,6 +150,9 @@ int main(void) {
   assert(write_config(test_conf_out) == 0);
   assert(read_config(test_conf_out) == 0);
   assert(config.ctrl_q_quit == 1);
+  assert(config.fps_unlock_menu == 0);
+  assert(config.render_scale == 0.75f);
+  assert(config.rt_shadow_update_interval == 2);
   assert(config.reflection_update_interval == 3);
   assert(config.fast_postfx == 0);
   assert(config.max_rt_shadows == 6);
@@ -162,6 +174,8 @@ int main(void) {
   assert(f_clamp != NULL);
   fputs(
     "reflection_update_interval 0\n"
+    "render_scale 0.1\n"
+    "rt_shadow_update_interval 0\n"
     "max_rt_shadows 99\n"
     "draw_distance_scale 0.25\n"
     "building_lod_scale 0.1\n"
@@ -173,6 +187,8 @@ int main(void) {
   fclose(f_clamp);
   assert(read_config(test_conf) == 0);
   assert(config.reflection_update_interval == 1);
+  assert(config.render_scale == 0.5f);
+  assert(config.rt_shadow_update_interval == 1);
   assert(config.max_rt_shadows == 12);
   assert(config.draw_distance_scale == 1.0f);
   assert(config.building_lod_scale == 0.5f);
@@ -184,6 +200,8 @@ int main(void) {
   assert(f_clamp_hi != NULL);
   fputs(
     "draw_distance_scale 9.5\n"
+    "render_scale 2.5\n"
+    "rt_shadow_update_interval 9\n"
     "building_lod_scale 7.5\n"
     "tree_draw_distance 2500\n"
     "vehicle_spawn_scale 9.0\n"
@@ -198,6 +216,8 @@ int main(void) {
   fclose(f_clamp_hi);
   assert(read_config(test_conf) == 0);
   assert(config.draw_distance_scale == 3.0f);
+  assert(config.render_scale == 1.0f);
+  assert(config.rt_shadow_update_interval == 4);
   assert(config.building_lod_scale == 3.0f);
   assert(config.tree_draw_distance == 800.0f);
   assert(config.vehicle_spawn_scale == 2.5f);

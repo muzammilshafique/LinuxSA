@@ -25,6 +25,8 @@
   CONFIG_VAR_INT(trilinear_filter); \
   CONFIG_VAR_INT(show_fps); \
   CONFIG_VAR_INT(fps_cap_30); \
+  CONFIG_VAR_INT(fps_unlock_menu); \
+  CONFIG_VAR_FLOAT(render_scale); \
   CONFIG_VAR_FLOAT(mouse_sensitivity); \
   CONFIG_VAR_INT(mouse_invert_y); \
   CONFIG_VAR_INT(prompt_type); \
@@ -49,6 +51,7 @@
   CONFIG_VAR_INT(reflection_update_interval); \
   CONFIG_VAR_INT(fast_postfx); \
   CONFIG_VAR_INT(max_rt_shadows); \
+  CONFIG_VAR_INT(rt_shadow_update_interval); \
   CONFIG_VAR_INT(fix_horizon_fog); \
   CONFIG_VAR_FLOAT(draw_distance_scale); \
   CONFIG_VAR_FLOAT(building_lod_scale); \
@@ -209,6 +212,8 @@ int read_config(const char *file) {
   config.trilinear_filter = 1;
   config.show_fps = 0; // small FPS counter in the top left corner
   config.fps_cap_30 = 0;
+  config.fps_unlock_menu = 1; // unlock to 60 FPS when navigating main/pause menus
+  config.render_scale = 1.0f; // 100% native resolution by default (0.5..1.0)
   config.mouse_sensitivity = 1.0f;
   config.mouse_invert_y = 0;
   config.prompt_type = 0;
@@ -234,6 +239,7 @@ int read_config(const char *file) {
   config.reflection_update_interval = 1; // update car sphere-map every frame (1 = stock, glitch-free; 2..8 = amortized)
   config.fast_postfx = 1;                // built-in 1-tap color grading shader (0 = stock 5-tap blur)
   config.max_rt_shadows = 8;             // max active real-time shadow RTT slots (1..12, stock 12)
+  config.rt_shadow_update_interval = 1;  // non-player RT shadow update interval (1 = every frame, 2..4 = staggered)
   config.fix_horizon_fog = 1;            // fix Remaster straight-line horizon cutoff bug (0 = stock)
   config.draw_distance_scale = 1.5f;     // outdoor FarClip & LOD horizon scale (1.0 = stock, 1.0..3.0)
   config.building_lod_scale = 1.5f;      // high-detail building LOD distance scale (1.0 = stock, 0.5..3.0)
@@ -321,11 +327,16 @@ int read_config(const char *file) {
     }
   }
 
+  config.fps_unlock_menu = config.fps_unlock_menu ? 1 : 0;
+  if (!(config.render_scale >= 0.5f)) config.render_scale = 0.5f;
+  if (config.render_scale > 1.0f) config.render_scale = 1.0f;
   if (config.reflection_update_interval < 1) config.reflection_update_interval = 1;
   if (config.reflection_update_interval > 8) config.reflection_update_interval = 8;
   config.fast_postfx = config.fast_postfx ? 1 : 0;
   if (config.max_rt_shadows < 1) config.max_rt_shadows = 1;
   if (config.max_rt_shadows > 12) config.max_rt_shadows = 12;
+  if (config.rt_shadow_update_interval < 1) config.rt_shadow_update_interval = 1;
+  if (config.rt_shadow_update_interval > 4) config.rt_shadow_update_interval = 4;
   config.fix_horizon_fog = config.fix_horizon_fog ? 1 : 0;
   if (!(config.draw_distance_scale >= 1.0f)) config.draw_distance_scale = 1.0f;
   if (config.draw_distance_scale > 3.0f) config.draw_distance_scale = 3.0f;
@@ -368,7 +379,9 @@ int write_config(const char *file) {
   fprintf(f, "%-24s %d    # Display height (-1 for native display height)\n", "screen_height", config.screen_height);
   fprintf(f, "%-24s %d    # 1 = Fullscreen, 0 = Windowed\n", "fullscreen", config.fullscreen);
   fprintf(f, "%-24s %d    # 1 = Enable VSync, 0 = Disable\n", "vsync", config.vsync);
-  fprintf(f, "%-24s %d    # 1 = Cap framerate to 30 FPS, 0 = 60 FPS\n", "fps_cap_30", config.fps_cap_30);
+  fprintf(f, "%-24s %d    # 1 = Cap gameplay framerate to 30 FPS, 0 = 60 FPS\n", "fps_cap_30", config.fps_cap_30);
+  fprintf(f, "%-24s %d    # 1 = Unlock to 60 FPS while navigating main/pause menus (when fps_cap_30 = 1)\n", "fps_unlock_menu", config.fps_unlock_menu);
+  fprintf(f, "%-24s %g    # 3D internal resolution scale (1.0 = native 100%%, 0.5..1.0; HUD/menus stay native)\n", "render_scale", config.render_scale);
   fprintf(f, "%-24s %d    # 1 = Show FPS counter, 0 = Hide\n", "show_fps", config.show_fps);
   fprintf(f, "%-24s %d    # 1 = Enable trilinear texture filtering\n\n", "trilinear_filter", config.trilinear_filter);
 
@@ -404,6 +417,7 @@ int write_config(const char *file) {
   fprintf(f, "%-24s %d    # Car sphere-map reflection update interval (1 = every frame, 2 = every 2nd frame, 1..8)\n", "reflection_update_interval", config.reflection_update_interval);
   fprintf(f, "%-24s %d    # 1 = Built-in 1-tap color grading (skips 5-tap blur), 0 = Stock\n", "fast_postfx", config.fast_postfx);
   fprintf(f, "%-24s %d    # Max simultaneous real-time shadow slots (1..12, stock 12)\n", "max_rt_shadows", config.max_rt_shadows);
+  fprintf(f, "%-24s %d    # Non-player RT shadow update interval (1 = every frame, 2..4 = staggered)\n", "rt_shadow_update_interval", config.rt_shadow_update_interval);
   fprintf(f, "%-24s %d    # 1 = Fix Remaster straight-line horizon cutoff bug, 0 = Stock\n", "fix_horizon_fog", config.fix_horizon_fog);
   fprintf(f, "%-24s %g    # Outdoor draw distance multiplier (1.0 = stock, 1.5 = extended, 1.0..3.0)\n", "draw_distance_scale", config.draw_distance_scale);
   fprintf(f, "%-24s %g    # Building high-detail LOD distance multiplier (1.0 = stock, 1.5 = sharper nearby buildings, 0.5..3.0)\n", "building_lod_scale", config.building_lod_scale);

@@ -38,9 +38,10 @@ static void test_skygfx_shaders(void) {
   skygfx_build_shader_source(car_flags, 3, 64, 0, 0, 0,
                              1, 1, pxl, sizeof(pxl), vtx, sizeof(vtx));
   assert(strstr(vtx, "mat3(ViewMatrix) * WorldNormal") != NULL);
-  assert(strstr(vtx, "Out_Spec.w = EnvMapCoefficient * DirLightDiffuseColor.x;") != NULL);
+  assert(strstr(vtx, "float specAmt = EnvMapCoefficient * DirLightDiffuseColor.x;") != NULL);
+  assert(strstr(vtx, "Out_Spec.w = specAmt;") != NULL);
   assert(strstr(pxl, "fcolor.xyz += texture2D(EnvMap, Out_Tex1).xyz * Out_Spec.w;") != NULL);
-  assert(strstr(pxl, "if (dist > 0.69 * 0.69)") != NULL);
+  assert(strstr(pxl, "clamp((0.4761 - dist) * 36.764706, 0.0, 1.0)") != NULL);
 
   /* 3. Tree with camera-based normals + alpha test (night-attenuated prelight) */
   uint32_t tree_flags = SKYGFX_FLAG_LIGHTING | SKYGFX_FLAG_COLOR_EMISSIVE |

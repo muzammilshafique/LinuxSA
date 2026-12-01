@@ -96,8 +96,8 @@ LINUX_RUNTIME_COND_PATCHES = {
     0x5ce44c: ("ctx->v[6].u128 = 0; if (g_cfg_ps2_corona_rotation) { ctx->v[6].f32[0] = (a64_ld_raw<float>(ctx->x[29] - 0x60ULL) + a64_ld_raw<float>(ctx->x[29] - 0x5cULL)) * 0.005f; }", ()),
     # CRealTimeShadowManager::Update (0x5e5f14, stock: ccmp x21, #0xb, #0x2, ne) -> cap active RT shadow RTT slots (1..12)
     0x5e5f14: ("if (fl.cond(1)) fl.subs64(ctx->x[21], (uint64_t)((g_cfg_max_rt_shadows > 0 ? g_cfg_max_rt_shadows : 1) - 1)); else fl.set_nzcv4(2);", ()),
-    # CMirrors::RenderReflections (0x5f3a20, stock: adrp x8, 0xca4000) -> amortize car sphere-map reflection pass across N frames
-    0x5f3a20: ("{ static uint64_t s_last_rb = 0; static uint32_t s_rf = 0; if (ctx->x[8] != s_last_rb) { s_last_rb = ctx->x[8]; s_rf = 0; } if (g_cfg_reflection_interval > 1 && (s_rf++ % (uint32_t)g_cfg_reflection_interval) != 0) goto L_5f3be4; } ctx->x[8] = g_recomp_game_base + 0xca4000ULL;", (0x5f3be4,)),
+    # CMirrors::RenderReflections (0x5f3a20, stock: adrp x8, 0xca4000) -> skip under PS2 static car reflections, else amortize car sphere-map reflection pass across N frames
+    0x5f3a20: ("{ static uint64_t s_last_rb = 0; static uint32_t s_rf = 0; if (g_cfg_ps2_car_reflections) goto L_5f3be4; if (ctx->x[8] != s_last_rb) { s_last_rb = ctx->x[8]; s_rf = 0; } if (g_cfg_reflection_interval > 1 && (s_rf++ % (uint32_t)g_cfg_reflection_interval) != 0) goto L_5f3be4; } ctx->x[8] = g_recomp_game_base + 0xca4000ULL;", (0x5f3be4,)),
     # CVisibilityPlugins::Initialise (0x6034f4..603654, stride 40B) -> expand m_alphaEntityList (200->1024), m_alphaUnderwaterEntityList (100->512), and m_alphaReallyDrawLastList (50->256)
     0x6034f4: ("ctx->x[0] = 0xa000ULL;", ()),
     0x603584: ("ctx->x[10] = 0x9fd8ULL;", ()),
@@ -180,6 +180,7 @@ NATIVE_OVERRIDE_ADDRS = {
     0x52df6c,  # CMatrix::UpdateRW() const
     0x52e014,  # CMatrix::UpdateMatrix(RwMatrixTag*)
     0x52ec54,  # CMatrix::CopyToRwMatrix(RwMatrixTag*) const
+    0x5e5d34,  # CRealTimeShadowManager::Update() (inline sort + cadence)
     0x75e0ec,  # _rwMatrixDefaultMultiply
     0x75e784,  # RwMatrixMultiply
     0x75ee3c,  # RwMatrixInvert
@@ -193,16 +194,24 @@ NATIVE_OVERRIDE_ADDRS = {
     0x762dbc,  # RwV3dTransformVector
     0x762dfc,  # RwV3dTransformVectors
     0x78cdd8,  # RenderQueue::ProcessAll (lock-free batch dispatch)
+    0x78cf60,  # RenderQueue::Flush (condvar wake)
+    0x78cf78,  # RenderQueue::Finish (condvar wake)
+    0x78cf90,  # RenderQueue::RunThread (zero-poll condvar wait for 5W TDP)
     0x78d244,  # RenderQueue::ApplyQueued
     0x78d2f8,  # RenderQueue::QueueCommand(RQCommand)
     0x78d348,  # RenderQueue::QueueCommand(RQCommand, uint32_t) (single-lock)
     0x78d3f0,  # RenderQueue::QueueDataAligned
     0x78d45c,  # RenderQueue::QueueData
     0x78d774,  # RenderQueue buffer alloc (1MB -> 4MB)
+    0x78fe28,  # RQ_Command_rqVertexBufferUpdate (GL_DYNAMIC_DRAW)
+    0x78fe88,  # RQ_Command_rqVertexBufferCPU (persistent streaming VBO ring)
+    0x790148,  # RQ_Command_rqIndexBufferUpdate (GL_DYNAMIC_DRAW)
+    0x7901a8,  # RQ_Command_rqIndexBufferCPU (persistent streaming IBO ring)
     0x791998,  # ES2Shader::SetVectorConstant
     0x791c94,  # ES2Shader::Select
     0x7928a8,  # RQ_Command_rqSelectShader
     0x793a04,  # RQ_Command_rqSelectTexture
+    0x794dc0,  # ES2Texture::UploadMip (async inline payload, no mid-frame Flush)
 }
 
 # Symbols hooked directly via hook_arm64() in source/hooks/ and source/platform/

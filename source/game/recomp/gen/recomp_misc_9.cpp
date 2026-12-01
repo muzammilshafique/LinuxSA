@@ -23120,6 +23120,7 @@ L_78cf5c:
     ctx->sp = r_sp; ctx->x[0] = r0; ctx->x[19] = r19; ctx->x[20] = r20; ctx->x[21] = r21; ctx->x[22] = r22; ctx->x[29] = r29; ctx->x[30] = r30;
 }
 
+#if 0 /* Overridden natively in recomp_hot_kernels.cpp (zero-poll condvar RQ sleep + wake) */
 // _ZN11RenderQueue5FlushEv @ 0x78cf60 (24 bytes)
 A64_RECOMP_FN void recomp_g_78cf60(A64Ctx * __restrict ctx) {
     (void)ctx;
@@ -23258,6 +23259,7 @@ L_78d11c:
     ctx->sp = r_sp; ctx->x[0] = r0; ctx->x[1] = r1; ctx->x[2] = r2; ctx->x[8] = r8; recomp_call_got(ctx, g_recomp_game_base, 0x83ee18ULL); r0 = ctx->x[0]; r1 = ctx->x[1]; r2 = ctx->x[2];
     ctx->sp = r_sp; ctx->x[0] = r0; ctx->x[1] = r1; ctx->x[2] = r2; ctx->x[19] = r19; ctx->x[20] = r20; ctx->x[21] = r21; ctx->x[22] = r22; ctx->x[23] = r23; ctx->x[24] = r24; ctx->x[29] = r29; ctx->x[30] = r30;
 }
+#endif
 
 // _Z14GraphicsThreadPv @ 0x78d120 (36 bytes)
 A64_RECOMP_FN void recomp_g_78d120(A64Ctx * __restrict ctx) {

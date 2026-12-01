@@ -1,0 +1,20 @@
+{
+  "files.watcherExclude": {
+    "**/.git/objects/**": true,
+    "**/.git/subtree-cache/**": true,
+    "**/GAME/**": true,
+    "**/build/**": true,
+    "**/build-*/**": true,
+    "**/dist/**": true,
+    "**/source/game/recomp/gen/**": true
+  },
+  "search.exclude": {
+    "**/GAME/**": true,
+    "**/build/**": true,
+    "**/build-*/**": true,
+    "**/dist/**": true
+  },
+  "scm.showHistoryGraph": false,
+  "git.autofetch": false,
+  "git.statusLimit": 1000
+}

@@ -219,6 +219,7 @@ static struct {
   int have_vbo;    GLuint vbo;
   int have_ibo;    GLuint ibo;
   int have_fbo;    GLuint fbo;
+  int have_rbo;    GLuint rbo;
   int have_vp;     GLint vpx, vpy; GLsizei vpw, vph;
   int have_sc;     GLint scx, scy; GLsizei scw, sch;
   int have_drange; GLfloat dnear, dfar;
@@ -524,21 +525,357 @@ static void glDeleteTextures_c(GLsizei n, const GLuint *t) {
   }
   glDeleteTextures(n, t);
 }
+/* ---- Persistent Disk Shader Program Binary Cache (GL_OES/ARB_get_program_binary) ----
+ * Eliminates shader linking + Intel Iris EU backend compilation stutters on all
+ * launches after first run. Keyed by GL driver identity + FNV-1a 64-bit hashes of
+ * the post-patch VS/FS sources and glBindAttribLocation bindings, so changing any
+ * config option (ps2_shading, ps2_car_reflections, ps2_radiosity, fix_horizon_fog)
+ * or updating Mesa automatically misses cleanly and rebuilds.
+ */
+#define SC_MAX_SHADERS 256
+#define SC_MAX_PROGS   128
+#define SC_MAGIC       0x53414231u /* "SAB1" */
+#define SC_MAX_BIN_LEN (16u * 1024u * 1024u)
+
+#ifndef GL_PROGRAM_BINARY_RETRIEVABLE_HINT
+#define GL_PROGRAM_BINARY_RETRIEVABLE_HINT 0x8257
+#endif
+#ifndef GL_PROGRAM_BINARY_LENGTH
+#define GL_PROGRAM_BINARY_LENGTH 0x8741
+#endif
+#ifndef GL_NUM_PROGRAM_BINARY_FORMATS
+#define GL_NUM_PROGRAM_BINARY_FORMATS 0x87FE
+#endif
+
+typedef void (*PFNGLGETPROGRAMBINARY_FN)(GLuint, GLsizei, GLsizei *, GLenum *, void *);
+typedef void (*PFNGLPROGRAMBINARY_FN)(GLuint, GLenum, const void *, GLsizei);
+typedef void (*PFNGLPROGRAMPARAMETERI_FN)(GLuint, GLenum, GLint);
+
+typedef struct {
+  GLuint   shader;
+  GLenum   type;
+  uint64_t src_hash;
+} ScShaderEntry;
+
+typedef struct {
+  GLuint   prog;
+  GLuint   vs;
+  GLuint   fs;
+  uint64_t attrib_hash;
+} ScProgEntry;
+
+typedef struct {
+  uint32_t magic;
+  uint32_t format;
+  uint32_t length;
+  uint32_t reserved;
+  uint64_t key_check;
+} ScBinHeader;
+
+static ScShaderEntry g_sc_shaders[SC_MAX_SHADERS];
+static ScProgEntry   g_sc_progs[SC_MAX_PROGS];
+static int      g_sc_init = 0;
+static int      g_sc_enabled = 0;
+static uint64_t g_sc_driver_hash = 0;
+static char     g_sc_dir[512];
+static PFNGLGETPROGRAMBINARY_FN  g_glGetProgramBinary = NULL;
+static PFNGLPROGRAMBINARY_FN     g_glProgramBinary = NULL;
+static PFNGLPROGRAMPARAMETERI_FN g_glProgramParameteri = NULL;
+
+static inline uint64_t fnv1a64_init(void) { return 14695981039346656037ULL; }
+static inline uint64_t fnv1a64_update(uint64_t h, const void *data, size_t len) {
+  const uint8_t *p = (const uint8_t *)data;
+  for (size_t i = 0; i < len; i++) {
+    h ^= (uint64_t)p[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+static inline uint64_t fnv1a64_str(uint64_t h, const char *s) {
+  if (!s) return h;
+  return fnv1a64_update(h, s, strlen(s));
+}
+
+static void sc_mkdir_p(const char *path) {
+  char tmp[512];
+  size_t len = strlen(path);
+  if (len == 0 || len >= sizeof(tmp)) return;
+  memcpy(tmp, path, len + 1);
+  for (char *p = tmp + 1; *p; p++) {
+    if (*p == '/') {
+      *p = '\0';
+      mkdir(tmp, 0755);
+      *p = '/';
+    }
+  }
+  mkdir(tmp, 0755);
+}
+
+static void sc_init_once(void) {
+  if (__builtin_expect(g_sc_init, 1))
+    return;
+  g_sc_init = 1;
+  const char *env = getenv("GTASA_SHADER_CACHE");
+  if (env && env[0] == '0')
+    return;
+
+  GLint num_fmts = 0;
+  glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &num_fmts);
+  if (num_fmts <= 0)
+    return;
+
+  g_glGetProgramBinary = (PFNGLGETPROGRAMBINARY_FN)eglGetProcAddress("glGetProgramBinary");
+  g_glProgramBinary    = (PFNGLPROGRAMBINARY_FN)eglGetProcAddress("glProgramBinary");
+  if (!g_glGetProgramBinary || !g_glProgramBinary) {
+    g_glGetProgramBinary = (PFNGLGETPROGRAMBINARY_FN)eglGetProcAddress("glGetProgramBinaryOES");
+    g_glProgramBinary    = (PFNGLPROGRAMBINARY_FN)eglGetProcAddress("glProgramBinaryOES");
+  }
+  g_glProgramParameteri = (PFNGLPROGRAMPARAMETERI_FN)eglGetProcAddress("glProgramParameteri");
+  if (!g_glGetProgramBinary || !g_glProgramBinary)
+    return;
+
+  const char *xdg = getenv("XDG_CACHE_HOME");
+  const char *home = getenv("HOME");
+  if (xdg && xdg[0] != '\0') {
+    snprintf(g_sc_dir, sizeof(g_sc_dir), "%s/LinuxSA/shaders", xdg);
+  } else if (home && home[0] != '\0') {
+    snprintf(g_sc_dir, sizeof(g_sc_dir), "%s/.cache/LinuxSA/shaders", home);
+  } else {
+    return;
+  }
+  sc_mkdir_p(g_sc_dir);
+
+  uint64_t dh = fnv1a64_init();
+  dh = fnv1a64_str(dh, (const char *)glGetString(GL_VENDOR));
+  dh = fnv1a64_update(dh, "|", 1);
+  dh = fnv1a64_str(dh, (const char *)glGetString(GL_RENDERER));
+  dh = fnv1a64_update(dh, "|", 1);
+  dh = fnv1a64_str(dh, (const char *)glGetString(GL_VERSION));
+  dh = fnv1a64_update(dh, "|", 1);
+  dh = fnv1a64_str(dh, (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION));
+  g_sc_driver_hash = dh;
+  g_sc_enabled = 1;
+  debugPrintf("GL: persistent shader binary cache enabled (%s, fmts=%d)\n", g_sc_dir, num_fmts);
+}
+
+static ScShaderEntry *sc_find_shader(GLuint shader, int create) {
+  if (shader == 0) return NULL;
+  ScShaderEntry *empty = NULL;
+  for (int i = 0; i < SC_MAX_SHADERS; i++) {
+    if (g_sc_shaders[i].shader == shader)
+      return &g_sc_shaders[i];
+    if (!empty && g_sc_shaders[i].shader == 0)
+      empty = &g_sc_shaders[i];
+  }
+  if (create && empty) {
+    memset(empty, 0, sizeof(*empty));
+    empty->shader = shader;
+    return empty;
+  }
+  return NULL;
+}
+
+static ScProgEntry *sc_find_prog(GLuint prog, int create) {
+  if (prog == 0) return NULL;
+  ScProgEntry *empty = NULL;
+  for (int i = 0; i < SC_MAX_PROGS; i++) {
+    if (g_sc_progs[i].prog == prog)
+      return &g_sc_progs[i];
+    if (!empty && g_sc_progs[i].prog == 0)
+      empty = &g_sc_progs[i];
+  }
+  if (create && empty) {
+    memset(empty, 0, sizeof(*empty));
+    empty->prog = prog;
+    empty->attrib_hash = fnv1a64_init();
+    return empty;
+  }
+  return NULL;
+}
+
+static void sc_record_shader_source(GLuint shader, GLsizei count,
+                                    const GLchar *const *string, const GLint *length) {
+  ScShaderEntry *e = sc_find_shader(shader, 1);
+  if (!e || count <= 0 || !string) return;
+  uint64_t h = fnv1a64_init();
+  for (GLsizei i = 0; i < count; i++) {
+    const char *s = string[i];
+    if (!s) continue;
+    size_t len = (length && length[i] >= 0) ? (size_t)length[i] : strlen(s);
+    h = fnv1a64_update(h, s, len);
+  }
+  e->src_hash = h;
+}
+
+static GLuint glCreateShader_c(GLenum type) {
+  GLuint s = glCreateShader(type);
+  if (s != 0) {
+    ScShaderEntry *e = sc_find_shader(s, 1);
+    if (e) {
+      e->type = type;
+      e->src_hash = 0;
+    }
+  }
+  return s;
+}
+
+static void glDeleteShader_c(GLuint s) {
+  ScShaderEntry *e = sc_find_shader(s, 0);
+  if (e) memset(e, 0, sizeof(*e));
+  glDeleteShader(s);
+}
+
+static void glAttachShader_c(GLuint p, GLuint s) {
+  ScProgEntry *pe = sc_find_prog(p, 1);
+  ScShaderEntry *se = sc_find_shader(s, 0);
+  if (pe && se) {
+    if (se->type == GL_VERTEX_SHADER) pe->vs = s;
+    else if (se->type == GL_FRAGMENT_SHADER) pe->fs = s;
+  }
+  glAttachShader(p, s);
+}
+
+static void glBindAttribLocation_c(GLuint p, GLuint index, const GLchar *name) {
+  ScProgEntry *pe = sc_find_prog(p, 1);
+  if (pe && name) {
+    pe->attrib_hash = fnv1a64_update(pe->attrib_hash, &index, sizeof(index));
+    pe->attrib_hash = fnv1a64_str(pe->attrib_hash, name);
+    pe->attrib_hash = fnv1a64_update(pe->attrib_hash, ";", 1);
+  }
+  glBindAttribLocation(p, index, name);
+}
+
+static int sc_compute_key(GLuint p, uint64_t *out_key, char *out_path, size_t path_cap) {
+  ScProgEntry *pe = sc_find_prog(p, 0);
+  if (!pe || !pe->vs || !pe->fs) return 0;
+  ScShaderEntry *vs = sc_find_shader(pe->vs, 0);
+  ScShaderEntry *fs = sc_find_shader(pe->fs, 0);
+  if (!vs || !fs || vs->src_hash == 0 || fs->src_hash == 0) return 0;
+
+  uint64_t key = fnv1a64_init();
+  key = fnv1a64_update(key, &vs->src_hash, sizeof(vs->src_hash));
+  key = fnv1a64_update(key, &fs->src_hash, sizeof(fs->src_hash));
+  key = fnv1a64_update(key, &pe->attrib_hash, sizeof(pe->attrib_hash));
+  *out_key = key;
+  snprintf(out_path, path_cap, "%s/%016llx_%016llx.bin",
+           g_sc_dir, (unsigned long long)g_sc_driver_hash, (unsigned long long)key);
+  return 1;
+}
+
+static int sc_try_load_program(GLuint p, uint64_t key, const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return 0;
+  ScBinHeader hdr;
+  if (fread(&hdr, sizeof(hdr), 1, f) != 1 ||
+      hdr.magic != SC_MAGIC || hdr.key_check != key ||
+      hdr.length == 0 || hdr.length > SC_MAX_BIN_LEN) {
+    fclose(f);
+    unlink(path);
+    return 0;
+  }
+  void *buf = malloc(hdr.length);
+  if (!buf) {
+    fclose(f);
+    return 0;
+  }
+  size_t got = fread(buf, 1, hdr.length, f);
+  fclose(f);
+  if (got != hdr.length) {
+    free(buf);
+    unlink(path);
+    return 0;
+  }
+  g_glProgramBinary(p, (GLenum)hdr.format, buf, (GLsizei)hdr.length);
+  free(buf);
+
+  GLint linked = GL_FALSE;
+  glGetProgramiv(p, GL_LINK_STATUS, &linked);
+  if (linked == GL_TRUE)
+    return 1;
+
+  unlink(path);
+  return 0;
+}
+
+static void sc_save_program(GLuint p, uint64_t key, const char *path) {
+  GLint linked = GL_FALSE;
+  glGetProgramiv(p, GL_LINK_STATUS, &linked);
+  if (linked != GL_TRUE) return;
+
+  GLint bin_len = 0;
+  glGetProgramiv(p, GL_PROGRAM_BINARY_LENGTH, &bin_len);
+  if (bin_len <= 0 || (uint32_t)bin_len > SC_MAX_BIN_LEN) return;
+
+  void *buf = malloc((size_t)bin_len);
+  if (!buf) return;
+
+  GLsizei actual_len = 0;
+  GLenum bin_fmt = 0;
+  g_glGetProgramBinary(p, bin_len, &actual_len, &bin_fmt, buf);
+  if (actual_len <= 0 || actual_len > bin_len) {
+    free(buf);
+    return;
+  }
+
+  char tmp_path[560];
+  snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", path, (int)getpid());
+  FILE *f = fopen(tmp_path, "wb");
+  if (f) {
+    ScBinHeader hdr;
+    hdr.magic     = SC_MAGIC;
+    hdr.format    = (uint32_t)bin_fmt;
+    hdr.length    = (uint32_t)actual_len;
+    hdr.reserved  = 0;
+    hdr.key_check = key;
+    int ok = (fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+              fwrite(buf, 1, (size_t)actual_len, f) == (size_t)actual_len);
+    fclose(f);
+    if (ok) {
+      if (rename(tmp_path, path) != 0)
+        unlink(tmp_path);
+    } else {
+      unlink(tmp_path);
+    }
+  }
+  free(buf);
+}
+
 static void glDeleteProgram_c(GLuint p) {
   if (glc.have_prog && glc.prog == p) glc.have_prog = 0;
   uc_invalidate_prog(p);
+  ScProgEntry *pe = sc_find_prog(p, 0);
+  if (pe) memset(pe, 0, sizeof(*pe));
   glDeleteProgram(p);
 }
 static void glLinkProgram_c(GLuint p) {
   uc_invalidate_prog(p);
-  if (__builtin_expect(g_gl_profile_enabled, 0)) {
-    uint64_t t0 = gl_prof_now_ns();
-    glLinkProgram(p);
-    __atomic_fetch_add(&g_stut_shader_calls, 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_stut_shader_ns, gl_prof_now_ns() - t0, __ATOMIC_RELAXED);
+  sc_init_once();
+
+  uint64_t key = 0;
+  char path[544];
+  int have_key = g_sc_enabled ? sc_compute_key(p, &key, path, sizeof(path)) : 0;
+
+  uint64_t t0 = __builtin_expect(g_gl_profile_enabled, 0) ? gl_prof_now_ns() : 0;
+  if (have_key && sc_try_load_program(p, key, path)) {
+    if (__builtin_expect(g_gl_profile_enabled, 0)) {
+      __atomic_fetch_add(&g_stut_shader_calls, 1, __ATOMIC_RELAXED);
+      __atomic_fetch_add(&g_stut_shader_ns, gl_prof_now_ns() - t0, __ATOMIC_RELAXED);
+    }
     return;
   }
+
+  if (have_key && g_glProgramParameteri)
+    g_glProgramParameteri(p, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+
   glLinkProgram(p);
+
+  if (have_key)
+    sc_save_program(p, key, path);
+
+  if (__builtin_expect(g_gl_profile_enabled, 0)) {
+    __atomic_fetch_add(&g_stut_shader_calls, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_stut_shader_ns, gl_prof_now_ns() - t0, __ATOMIC_RELAXED);
+  }
 }
 static void glBindBuffer_c(GLenum target, GLuint buffer) {
   gl_prof_state_call();
@@ -564,20 +901,92 @@ static void glDeleteBuffers_c(GLsizei n, const GLuint *buffers) {
   glc.have_ibo = 0;
   glDeleteBuffers(n, buffers);
 }
-/* ---- Zero-compromise Intel UHD 620 / iGPU backbuffer transient invalidation ----
- * Discards default backbuffer depth/stencil right before SwapBuffers so Mesa
- * iris/crocus/radeonsi skips writing dead HiZ/depth tiles back to system RAM
- * (zero visual impact, 5W TDP memory bandwidth save).
- * Offscreen FBO depth attachments are intentionally NOT invalidated on unbind
- * because GTA SA's RQRenderTarget shares depth renderbuffers across FBOs.
+/* ---- Zero-compromise Intel UHD 620 / iGPU FBO & backbuffer depth invalidation ----
+ * 1) Discards default backbuffer depth/stencil right before SwapBuffers so Mesa
+ *    iris/crocus/radeonsi skips writing dead HiZ/depth tiles back to system RAM.
+ * 2) Tracks RBO->refcount across FBOs; when unbinding an offscreen FBO whose depth
+ *    RBO is strictly private (refcount == 1, never shared like AltRT+ShadowRT) AND
+ *    either returning to FBO 0 or leaving a small RTT (<= 512x512 shadows/mirrors),
+ *    discards GL_DEPTH_ATTACHMENT before switching FBO (zero visual impact, big
+ *    DDR4 bandwidth + HiZ resolve win on 5W TDP Intel UHD 620).
  */
 typedef void (*PFNGLINVALIDATEFRAMEBUFFER_FN)(GLenum target, GLsizei numAttachments, const GLenum *attachments);
 static PFNGLINVALIDATEFRAMEBUFFER_FN g_glInvalidateFramebuffer = NULL;
 static int g_fbo_inv_init = 0;
 static int g_fbo_inv_enabled = 1;
 
-#define GL_DEPTH_ENUM_DEFAULT    0x1801u
-#define GL_STENCIL_ENUM_DEFAULT  0x1802u
+#define GL_DEPTH_ENUM_DEFAULT      0x1801u
+#define GL_STENCIL_ENUM_DEFAULT    0x1802u
+#define GL_DEPTH_STENCIL_ATT_ENUM  0x821Au
+
+#define FBO_TRACK_MAX 64
+#define RBO_TRACK_MAX 64
+
+typedef struct {
+  GLuint  rbo;
+  GLsizei w;
+  GLsizei h;
+  uint8_t is_depth;
+  uint8_t refcount;
+} RboTrackEntry;
+
+typedef struct {
+  GLuint fbo;
+  GLuint depth_rbo;
+} FboTrackEntry;
+
+static RboTrackEntry g_rbo_track[RBO_TRACK_MAX];
+static FboTrackEntry g_fbo_track[FBO_TRACK_MAX];
+
+static RboTrackEntry *rbo_track_find(GLuint rbo, int create) {
+  if (rbo == 0) return NULL;
+  RboTrackEntry *empty = NULL;
+  for (int i = 0; i < RBO_TRACK_MAX; i++) {
+    if (g_rbo_track[i].rbo == rbo)
+      return &g_rbo_track[i];
+    if (!empty && g_rbo_track[i].rbo == 0)
+      empty = &g_rbo_track[i];
+  }
+  if (create && empty) {
+    memset(empty, 0, sizeof(*empty));
+    empty->rbo = rbo;
+    return empty;
+  }
+  return NULL;
+}
+
+static FboTrackEntry *fbo_track_find(GLuint fbo, int create) {
+  if (fbo == 0) return NULL;
+  FboTrackEntry *empty = NULL;
+  for (int i = 0; i < FBO_TRACK_MAX; i++) {
+    if (g_fbo_track[i].fbo == fbo)
+      return &g_fbo_track[i];
+    if (!empty && g_fbo_track[i].fbo == 0)
+      empty = &g_fbo_track[i];
+  }
+  if (create && empty) {
+    memset(empty, 0, sizeof(*empty));
+    empty->fbo = fbo;
+    return empty;
+  }
+  return NULL;
+}
+
+static int rbo_format_is_depth(GLenum fmt) {
+  switch (fmt) {
+    case 0x1902u: /* GL_DEPTH_COMPONENT */
+    case 0x81A5u: /* GL_DEPTH_COMPONENT16 */
+    case 0x81A6u: /* GL_DEPTH_COMPONENT24 */
+    case 0x81A7u: /* GL_DEPTH_COMPONENT32 */
+    case 0x8CACu: /* GL_DEPTH_COMPONENT32F */
+    case 0x88F0u: /* GL_DEPTH24_STENCIL8 */
+    case 0x8CADu: /* GL_DEPTH32F_STENCIL8 */
+    case 0x8E2Cu: /* GL_DEPTH_COMPONENT16_NONLINEAR_NV / ES2 depth */
+      return 1;
+    default:
+      return 0;
+  }
+}
 
 static void gl_fbo_invalidate_init(void) {
   if (__builtin_expect(g_fbo_inv_init, 1))
@@ -593,10 +1002,91 @@ static void gl_fbo_invalidate_init(void) {
     g_glInvalidateFramebuffer = (PFNGLINVALIDATEFRAMEBUFFER_FN)eglGetProcAddress("glDiscardFramebufferEXT");
 }
 
+static void glBindRenderbuffer_c(GLenum target, GLuint rbo) {
+  if (target == GL_RENDERBUFFER) {
+    glc.have_rbo = 1;
+    glc.rbo = rbo;
+  } else {
+    glc.have_rbo = 0;
+  }
+  glBindRenderbuffer(target, rbo);
+}
+
+static void glRenderbufferStorage_c(GLenum target, GLenum internalformat,
+                                    GLsizei width, GLsizei height) {
+  if (target == GL_RENDERBUFFER && glc.have_rbo && glc.rbo != 0) {
+    RboTrackEntry *e = rbo_track_find(glc.rbo, 1);
+    if (e) {
+      e->w = width;
+      e->h = height;
+      e->is_depth = (uint8_t)rbo_format_is_depth(internalformat);
+    }
+  }
+  glRenderbufferStorage(target, internalformat, width, height);
+}
+
+static void glDeleteRenderbuffers_c(GLsizei n, const GLuint *rbos) {
+  for (GLsizei i = 0; i < n; i++) {
+    GLuint id = rbos[i];
+    if (id == 0) continue;
+    if (glc.have_rbo && glc.rbo == id) {
+      glc.rbo = 0;
+      glc.have_rbo = 0;
+    }
+    RboTrackEntry *re = rbo_track_find(id, 0);
+    if (re) memset(re, 0, sizeof(*re));
+    for (int f = 0; f < FBO_TRACK_MAX; f++) {
+      if (g_fbo_track[f].fbo != 0 && g_fbo_track[f].depth_rbo == id)
+        g_fbo_track[f].depth_rbo = 0;
+    }
+  }
+  glDeleteRenderbuffers(n, rbos);
+}
+
+static void glFramebufferRenderbuffer_c(GLenum target, GLenum attachment,
+                                        GLenum renderbuffertarget, GLuint rbo) {
+  if (target == GL_FRAMEBUFFER && glc.have_fbo && glc.fbo != 0 &&
+      (attachment == GL_DEPTH_ATTACHMENT || attachment == GL_DEPTH_STENCIL_ATT_ENUM)) {
+    FboTrackEntry *fe = fbo_track_find(glc.fbo, 1);
+    if (fe && fe->depth_rbo != rbo) {
+      if (fe->depth_rbo != 0) {
+        RboTrackEntry *old_re = rbo_track_find(fe->depth_rbo, 0);
+        if (old_re && old_re->refcount > 0)
+          old_re->refcount--;
+      }
+      fe->depth_rbo = rbo;
+      if (rbo != 0) {
+        RboTrackEntry *new_re = rbo_track_find(rbo, 1);
+        if (new_re) {
+          new_re->is_depth = 1;
+          if (new_re->refcount < 255)
+            new_re->refcount++;
+        }
+      }
+    }
+  }
+  glFramebufferRenderbuffer(target, attachment, renderbuffertarget, rbo);
+}
+
 static void glBindFramebuffer_c(GLenum target, GLuint fb) {
   gl_prof_state_call();
   if (target == GL_FRAMEBUFFER) {
     if (glc_enabled && glc.have_fbo && glc.fbo == fb) { gl_prof_state_hit(); return; }
+    if (glc_enabled && g_fbo_inv_enabled && glc.have_fbo && glc.fbo != 0) {
+      FboTrackEntry *fe = fbo_track_find(glc.fbo, 0);
+      if (fe && fe->depth_rbo != 0) {
+        RboTrackEntry *re = rbo_track_find(fe->depth_rbo, 0);
+        if (re && re->is_depth && re->refcount == 1 &&
+            (fb == 0 || (re->w > 0 && re->h > 0 && re->w <= 512 && re->h <= 512))) {
+          gl_fbo_invalidate_init();
+          if (g_glInvalidateFramebuffer) {
+            static const GLenum depth_att = GL_DEPTH_ATTACHMENT;
+            g_glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depth_att);
+            gl_prof_fbo_invalidate();
+          }
+        }
+      }
+    }
     glc.have_fbo = 1; glc.fbo = fb;
   } else {
     glc.have_fbo = 0;
@@ -605,7 +1095,17 @@ static void glBindFramebuffer_c(GLenum target, GLuint fb) {
 }
 static void glDeleteFramebuffers_c(GLsizei n, const GLuint *fbs) {
   for (GLsizei i = 0; i < n; i++) {
-    if (glc.fbo == fbs[i]) glc.fbo = 0;
+    GLuint id = fbs[i];
+    if (glc.fbo == id) glc.fbo = 0;
+    FboTrackEntry *fe = fbo_track_find(id, 0);
+    if (fe) {
+      if (fe->depth_rbo != 0) {
+        RboTrackEntry *re = rbo_track_find(fe->depth_rbo, 0);
+        if (re && re->refcount > 0)
+          re->refcount--;
+      }
+      memset(fe, 0, sizeof(*fe));
+    }
   }
   glc.have_fbo = 0;
   glDeleteFramebuffers(n, fbs);
@@ -900,6 +1400,176 @@ void gtasa_glBufferSubData(uint32_t target, intptr_t off, intptr_t size, const v
   glBufferSubData(target, off, size, data);
 }
 
+/* ---- Persistent-Mapped Streaming VBO/IBO Ring (GL_EXT/ARB_buffer_storage) ----
+ * Replaces Mesa Iris's per-draw client-side vertex/index array memcpy & temporary
+ * upload BO allocation for RQ_Command_rqVertexBufferCPU / rqIndexBufferCPU draws
+ * (particles, coronas, 2D HUD, shadows, vehicles/peds immediate batches).
+ * Uses 4 fenced sections (VB: 4x1MB = 4MB, IB: 4x256KB = 1MB) with non-zero byte
+ * offsets (>= 16) so g_cpuVBData/g_cpuIBData remain non-zero and work directly
+ * with RQ_Command_rqSetVertexDescription, rqDrawIndexed, and glVertexAttribPointer_c.
+ * Cleanly falls back to VBO=0 + raw CPU pointers if unsupported or GTASA_STREAM_RING=0.
+ */
+#define STREAM_RING_SECTIONS 4
+#define STREAM_VB_SEC_BYTES  (1024u * 1024u)
+#define STREAM_IB_SEC_BYTES  (256u * 1024u)
+#define STREAM_RING_ALIGN    16u
+
+#ifndef GL_MAP_WRITE_BIT
+#define GL_MAP_WRITE_BIT      0x0002u
+#endif
+#ifndef GL_MAP_PERSISTENT_BIT
+#define GL_MAP_PERSISTENT_BIT 0x0040u
+#endif
+#ifndef GL_MAP_COHERENT_BIT
+#define GL_MAP_COHERENT_BIT   0x0080u
+#endif
+#ifndef GL_SYNC_GPU_COMMANDS_COMPLETE
+#define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117u
+#endif
+#ifndef GL_SYNC_FLUSH_COMMANDS_BIT
+#define GL_SYNC_FLUSH_COMMANDS_BIT    0x00000001u
+#endif
+
+typedef void *GLsync_t;
+typedef void (*PFNGLBUFFERSTORAGE_FN)(GLenum, GLsizeiptr, const void *, GLbitfield);
+typedef void *(*PFNGLMAPBUFFERRANGE_FN)(GLenum, GLintptr, GLsizeiptr, GLbitfield);
+typedef GLsync_t (*PFNGLFENCESYNC_FN)(GLenum, GLbitfield);
+typedef GLenum (*PFNGLCLIENTWAITSYNC_FN)(GLsync_t, GLbitfield, uint64_t);
+typedef void (*PFNGLDELETESYNC_FN)(GLsync_t);
+
+typedef struct {
+  GLuint   bo;
+  uint8_t *mapped;
+  uint32_t sec_bytes;
+  uint32_t sec_idx;
+  uint32_t sec_pos;
+  GLsync_t fences[STREAM_RING_SECTIONS];
+} GlStreamRing;
+
+static GlStreamRing g_vb_ring;
+static GlStreamRing g_ib_ring;
+static int g_stream_ring_init = 0;
+static int g_stream_ring_ok = 0;
+static PFNGLBUFFERSTORAGE_FN  g_glBufferStorage = NULL;
+static PFNGLMAPBUFFERRANGE_FN g_glMapBufferRange = NULL;
+static PFNGLFENCESYNC_FN      g_glFenceSync = NULL;
+static PFNGLCLIENTWAITSYNC_FN g_glClientWaitSync = NULL;
+static PFNGLDELETESYNC_FN     g_glDeleteSync = NULL;
+
+static int gl_stream_ring_alloc(GlStreamRing *r, GLenum target, uint32_t sec_bytes) {
+  const GLsizeiptr total = (GLsizeiptr)sec_bytes * STREAM_RING_SECTIONS;
+  const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+  GLuint bo = 0;
+  glGenBuffers(1, &bo);
+  if (bo == 0) return 0;
+
+  glBindBuffer(target, bo);
+  g_glBufferStorage(target, total, NULL, flags);
+  uint8_t *ptr = (uint8_t *)g_glMapBufferRange(target, 0, total, flags);
+  if (!ptr) {
+    glBindBuffer(target, 0);
+    glDeleteBuffers(1, &bo);
+    return 0;
+  }
+
+  memset(r, 0, sizeof(*r));
+  r->bo        = bo;
+  r->mapped    = ptr;
+  r->sec_bytes = sec_bytes;
+  r->sec_idx   = 0;
+  r->sec_pos   = STREAM_RING_ALIGN; /* guarantee offset >= 16 (never 0) */
+  return 1;
+}
+
+static void gl_stream_ring_init_once(void) {
+  if (__builtin_expect(g_stream_ring_init, 1))
+    return;
+  g_stream_ring_init = 1;
+
+  const char *env = getenv("GTASA_STREAM_RING");
+  if (env && env[0] == '0')
+    return;
+
+  const char *exts = (const char *)glGetString(GL_EXTENSIONS);
+  if (!exts || (!strstr(exts, "GL_EXT_buffer_storage") && !strstr(exts, "GL_ARB_buffer_storage")))
+    return;
+
+  g_glBufferStorage = (PFNGLBUFFERSTORAGE_FN)eglGetProcAddress("glBufferStorageEXT");
+  if (!g_glBufferStorage)
+    g_glBufferStorage = (PFNGLBUFFERSTORAGE_FN)eglGetProcAddress("glBufferStorage");
+  g_glMapBufferRange = (PFNGLMAPBUFFERRANGE_FN)eglGetProcAddress("glMapBufferRange");
+  if (!g_glMapBufferRange)
+    g_glMapBufferRange = (PFNGLMAPBUFFERRANGE_FN)eglGetProcAddress("glMapBufferRangeEXT");
+  g_glFenceSync      = (PFNGLFENCESYNC_FN)eglGetProcAddress("glFenceSync");
+  g_glClientWaitSync = (PFNGLCLIENTWAITSYNC_FN)eglGetProcAddress("glClientWaitSync");
+  g_glDeleteSync     = (PFNGLDELETESYNC_FN)eglGetProcAddress("glDeleteSync");
+
+  if (!g_glBufferStorage || !g_glMapBufferRange ||
+      !g_glFenceSync || !g_glClientWaitSync || !g_glDeleteSync)
+    return;
+
+  GLuint prev_vbo = glc.have_vbo ? glc.vbo : 0;
+  GLuint prev_ibo = glc.have_ibo ? glc.ibo : 0;
+  int vb_ok = gl_stream_ring_alloc(&g_vb_ring, GL_ARRAY_BUFFER, STREAM_VB_SEC_BYTES);
+  int ib_ok = vb_ok ? gl_stream_ring_alloc(&g_ib_ring, GL_ELEMENT_ARRAY_BUFFER, STREAM_IB_SEC_BYTES) : 0;
+
+  glBindBuffer(GL_ARRAY_BUFFER, prev_vbo);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prev_ibo);
+
+  if (!vb_ok || !ib_ok) {
+    if (g_vb_ring.bo) { glDeleteBuffers(1, &g_vb_ring.bo); memset(&g_vb_ring, 0, sizeof(g_vb_ring)); }
+    if (g_ib_ring.bo) { glDeleteBuffers(1, &g_ib_ring.bo); memset(&g_ib_ring, 0, sizeof(g_ib_ring)); }
+    return;
+  }
+
+  g_stream_ring_ok = 1;
+  debugPrintf("GL: persistent streaming VBO(%u KB)/IBO(%u KB) ring enabled (%d sections)\n",
+              (STREAM_VB_SEC_BYTES * STREAM_RING_SECTIONS) / 1024u,
+              (STREAM_IB_SEC_BYTES * STREAM_RING_SECTIONS) / 1024u,
+              STREAM_RING_SECTIONS);
+}
+
+static uintptr_t gl_stream_ring_upload(GlStreamRing *r, GLenum target,
+                                       const void *data, uint32_t size) {
+  gl_stream_ring_init_once();
+  if (__builtin_expect(!g_stream_ring_ok || !data || size == 0u ||
+                       size > (r->sec_bytes - STREAM_RING_ALIGN), 0)) {
+    glBindBuffer_c(target, 0);
+    return 0;
+  }
+
+  const uint32_t aligned = (size + (STREAM_RING_ALIGN - 1u)) & ~(STREAM_RING_ALIGN - 1u);
+  if (__builtin_expect(r->sec_pos + aligned > r->sec_bytes, 0)) {
+    uint32_t cur = r->sec_idx;
+    if (r->fences[cur])
+      g_glDeleteSync(r->fences[cur]);
+    r->fences[cur] = g_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+
+    uint32_t next = (cur + 1u) % STREAM_RING_SECTIONS;
+    if (r->fences[next]) {
+      g_glClientWaitSync(r->fences[next], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ULL);
+      g_glDeleteSync(r->fences[next]);
+      r->fences[next] = NULL;
+    }
+    r->sec_idx = next;
+    r->sec_pos = STREAM_RING_ALIGN; /* always >= 16 */
+  }
+
+  const uint32_t off = r->sec_idx * r->sec_bytes + r->sec_pos;
+  memcpy(r->mapped + off, data, size);
+  r->sec_pos += aligned;
+  glBindBuffer_c(target, r->bo);
+  return (uintptr_t)off;
+}
+
+uintptr_t gtasa_gl_stream_vb_upload(const void *data, uint32_t size) {
+  return gl_stream_ring_upload(&g_vb_ring, GL_ARRAY_BUFFER, data, size);
+}
+
+uintptr_t gtasa_gl_stream_ib_upload(const void *data, uint32_t size) {
+  return gl_stream_ring_upload(&g_ib_ring, GL_ELEMENT_ARRAY_BUFFER, data, size);
+}
+
 // Frame boundary: invalidate the state cache once per frame, then run the real
 // swap hook. The wrapper's own direct GL there (movie player / FPS overlay) goes
 // around the cache, so this keeps the game's next frame from trusting a stale
@@ -913,6 +1583,17 @@ static EGLConfig g_sdl_egl_config;
 static EGLSurface g_sdl_egl_surface;
 static EGLContext g_sdl_egl_context;
 static bool g_sdl_native_context;
+static int g_desired_swap_interval = -2;
+static int g_applied_swap_interval = -2;
+static int g_applied_swap_interval_actual = 0;
+
+void linux_set_desired_swap_interval(int interval) {
+  __atomic_store_n(&g_desired_swap_interval, interval, __ATOMIC_RELEASE);
+}
+
+int linux_get_applied_swap_interval(void) {
+  return __atomic_load_n(&g_applied_swap_interval_actual, __ATOMIC_ACQUIRE);
+}
 
 static inline bool is_render_queue_thread(void) {
   static _Thread_local int is_rq = -1;
@@ -956,6 +1637,28 @@ SDL_Window *linux_get_sdl_window(void) {
 
 static unsigned int eglSwapBuffers_cache(void *display, void *surface) {
   static unsigned long frames;
+  {
+    int desired = __atomic_load_n(&g_desired_swap_interval, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(desired != g_applied_swap_interval && desired >= 0, 0)) {
+      g_applied_swap_interval = desired;
+      int actual = desired;
+      if (desired == 2) {
+        if (!SDL_GL_SetSwapInterval(2)) {
+          if (!SDL_GL_SetSwapInterval(-1))
+            SDL_GL_SetSwapInterval(1);
+          actual = 1;
+        }
+      } else if (desired == 1) {
+        if (!SDL_GL_SetSwapInterval(-1))
+          SDL_GL_SetSwapInterval(1);
+        actual = 1;
+      } else {
+        SDL_GL_SetSwapInterval(0);
+        actual = 0;
+      }
+      __atomic_store_n(&g_applied_swap_interval_actual, actual, __ATOMIC_RELEASE);
+    }
+  }
   if (config.show_fps) {
     fps_render();
   }
@@ -1484,6 +2187,12 @@ void glTexParameteriHook(GLenum target, GLenum param, GLint val) {
   glTexParameteri(target, param, val);
 }
 
+static void glShaderSource_commit(GLuint shader, GLsizei count,
+                                  const GLchar *const *string, const GLint *length) {
+  sc_record_shader_source(shader, count, string, length);
+  glShaderSource(shader, count, string, length);
+}
+
 /* Remaster vertex-shader horizon fog fix:
  * Stock ES2Shader clamps Out_FogAmt to 0.90 instead of 1.00, leaving geometry
  * right at FarClp 10% unfogged as a razor-sharp silhouette line against the sky.
@@ -1492,7 +2201,7 @@ void glTexParameteriHook(GLenum target, GLenum param, GLint val) {
 static void glShaderSource_w(GLuint shader, GLsizei count,
                              const GLchar *const *string, const GLint *length) {
   if ((!config.fix_horizon_fog && config.ps2_radiosity <= 0) || count <= 0 || !string) {
-    glShaderSource(shader, count, string, length);
+    glShaderSource_commit(shader, count, string, length);
     return;
   }
 
@@ -1516,7 +2225,7 @@ static void glShaderSource_w(GLuint shader, GLsizei count,
             s_rad_logged = 1;
             debugPrintf("ps2-radiosity: patched AltRT PostFX shader (level=%d)\n", config.ps2_radiosity);
           }
-          glShaderSource(shader, count, ptrs, lens);
+          glShaderSource_commit(shader, count, ptrs, lens);
           free(lens);
           free(ptrs);
           free(rad_src);
@@ -1530,7 +2239,7 @@ static void glShaderSource_w(GLuint shader, GLsizei count,
   }
 
   if (!config.fix_horizon_fog) {
-    glShaderSource(shader, count, string, length);
+    glShaderSource_commit(shader, count, string, length);
     return;
   }
 
@@ -1559,7 +2268,7 @@ static void glShaderSource_w(GLuint shader, GLsizei count,
   }
 
   if (match_idx < 0) {
-    glShaderSource(shader, count, string, length);
+    glShaderSource_commit(shader, count, string, length);
     return;
   }
 
@@ -1568,7 +2277,7 @@ static void glShaderSource_w(GLuint shader, GLsizei count,
   if (!ptrs || !patched) {
     free(ptrs);
     free(patched);
-    glShaderSource(shader, count, string, length);
+    glShaderSource_commit(shader, count, string, length);
     return;
   }
 
@@ -1584,7 +2293,7 @@ static void glShaderSource_w(GLuint shader, GLsizei count,
     debugPrintf("horizon-fix: patched ES2 vertex shader Out_FogAmt clamp 0.90 -> 1.00\n");
   }
 
-  glShaderSource(shader, count, ptrs, length);
+  glShaderSource_commit(shader, count, ptrs, length);
   free(patched);
   free(ptrs);
 }
@@ -1903,11 +2612,11 @@ DynLibFunction dynlib_functions[] = {
   { "getenv", (uintptr_t)&getenv },
 
   { "glActiveTexture", (uintptr_t)&glActiveTexture_c },
-  { "glAttachShader", (uintptr_t)&glAttachShader },
-  { "glBindAttribLocation", (uintptr_t)&glBindAttribLocation },
+  { "glAttachShader", (uintptr_t)&glAttachShader_c },
+  { "glBindAttribLocation", (uintptr_t)&glBindAttribLocation_c },
   { "glBindBuffer", (uintptr_t)&glBindBuffer_c },
   { "glBindFramebuffer", (uintptr_t)&glBindFramebuffer_c },
-  { "glBindRenderbuffer", (uintptr_t)&glBindRenderbuffer },
+  { "glBindRenderbuffer", (uintptr_t)&glBindRenderbuffer_c },
   { "glBindTexture", (uintptr_t)&glBindTexture_c },
   { "glBlendFunc", (uintptr_t)&glBlendFunc_c },
   { "glBlendFuncSeparate", (uintptr_t)&glBlendFuncSeparate_c },
@@ -1921,13 +2630,13 @@ DynLibFunction dynlib_functions[] = {
   { "glCompileShader", (uintptr_t)&glCompileShader_w },
   { "glCompressedTexImage2D", (uintptr_t)&glCompressedTexImage2D_w },
   { "glCreateProgram", (uintptr_t)&glCreateProgram },
-  { "glCreateShader", (uintptr_t)&glCreateShader },
+  { "glCreateShader", (uintptr_t)&glCreateShader_c },
   { "glCullFace", (uintptr_t)&glCullFace_c },
   { "glDeleteBuffers", (uintptr_t)&glDeleteBuffers_c },
   { "glDeleteFramebuffers", (uintptr_t)&glDeleteFramebuffers_c },
   { "glDeleteProgram", (uintptr_t)&glDeleteProgram_c },
-  { "glDeleteRenderbuffers", (uintptr_t)&glDeleteRenderbuffers },
-  { "glDeleteShader", (uintptr_t)&glDeleteShader },
+  { "glDeleteRenderbuffers", (uintptr_t)&glDeleteRenderbuffers_c },
+  { "glDeleteShader", (uintptr_t)&glDeleteShader_c },
   { "glDeleteTextures", (uintptr_t)&glDeleteTextures_c },
   { "glDepthFunc", (uintptr_t)&glDepthFunc_c },
   { "glDepthMask", (uintptr_t)&glDepthMask_c },
@@ -1939,7 +2648,7 @@ DynLibFunction dynlib_functions[] = {
   { "glEnable", (uintptr_t)&glEnable_c },
   { "glEnableVertexAttribArray", (uintptr_t)&glEnableVertexAttribArray_c },
   { "glFinish", (uintptr_t)&glFinish_w },
-  { "glFramebufferRenderbuffer", (uintptr_t)&glFramebufferRenderbuffer },
+  { "glFramebufferRenderbuffer", (uintptr_t)&glFramebufferRenderbuffer_c },
   { "glFramebufferTexture2D", (uintptr_t)&glFramebufferTexture2D },
   { "glFrontFace", (uintptr_t)&glFrontFace_c },
   { "glGenBuffers", (uintptr_t)&glGenBuffers },
@@ -1962,7 +2671,7 @@ DynLibFunction dynlib_functions[] = {
   { "glLinkProgram", (uintptr_t)&glLinkProgram_c },
   { "glPolygonOffset", (uintptr_t)&glPolygonOffset_c },
   { "glReadPixels", (uintptr_t)&glReadPixels_w },
-  { "glRenderbufferStorage", (uintptr_t)&glRenderbufferStorage },
+  { "glRenderbufferStorage", (uintptr_t)&glRenderbufferStorage_c },
   { "glScissor", (uintptr_t)&glScissor_c },
   { "glShaderSource", (uintptr_t)&glShaderSource_w },
   { "glTexImage2D", (uintptr_t)&glTexImage2D_w },

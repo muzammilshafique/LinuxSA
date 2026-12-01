@@ -12283,6 +12283,7 @@ L_5e5d28:
     ctx->x[0] = r0; ctx->v[0] = v0; ctx->v[1] = v1; ctx->v[2] = v2; ctx->v[3] = v3; ctx->v[4] = v4; ctx->v[5] = v5; ctx->v[6] = v6; return;
 }
 
+#if 0 // Native override in recomp_hot_kernels.cpp (inline sort + rt_shadow_update_interval)
 // _ZN22CRealTimeShadowManager6UpdateEv @ 0x5e5d34 (984 bytes)
 A64_RECOMP_FN void recomp_g_5e5d34(A64Ctx * __restrict ctx) {
     (void)ctx;
@@ -12550,6 +12551,7 @@ L_5e6108:
     ctx->sp = r_sp; ctx->x[0] = r0; ctx->x[1] = r1; ctx->x[2] = r2; ctx->x[3] = r3; ctx->x[8] = r8; ctx->x[16] = r16; ctx->v[0] = v0; ctx->v[1] = v1; ctx->v[2] = v2; ctx->v[3] = v3; ctx->v[4] = v4; ctx->v[5] = v5; recomp_call_got(ctx, g_recomp_game_base, 0x83ee18ULL); r0 = ctx->x[0]; r1 = ctx->x[1]; r2 = ctx->x[2]; r3 = ctx->x[3]; v0 = ctx->v[0]; v1 = ctx->v[1]; v2 = ctx->v[2]; v3 = ctx->v[3]; v4 = ctx->v[4]; v5 = ctx->v[5];
     ctx->sp = r_sp; ctx->x[0] = r0; ctx->x[1] = r1; ctx->x[2] = r2; ctx->x[3] = r3; ctx->x[19] = r19; ctx->x[20] = r20; ctx->x[21] = r21; ctx->x[22] = r22; ctx->x[23] = r23; ctx->x[24] = r24; ctx->x[25] = r25; ctx->x[26] = r26; ctx->x[27] = r27; ctx->x[28] = r28; ctx->x[29] = r29; ctx->x[30] = r30; ctx->v[0] = v0; ctx->v[1] = v1; ctx->v[2] = v2; ctx->v[3] = v3; ctx->v[4] = v4; ctx->v[5] = v5;
 }
+#endif
 
 // _ZN22CRealTimeShadowManager20ReturnRealTimeShadowEP15CRealTimeShadow @ 0x5e610c (24 bytes)
 A64_RECOMP_FN void recomp_g_5e610c(A64Ctx * __restrict ctx) {

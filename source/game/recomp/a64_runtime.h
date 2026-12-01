@@ -66,6 +66,9 @@ extern int g_cfg_ps2_corona_rotation;
 extern int g_cfg_reflection_interval;
 extern int g_cfg_fast_postfx;
 extern int g_cfg_max_rt_shadows;
+extern int g_cfg_rt_shadow_interval;
+extern int g_cfg_ps2_car_reflections;
+extern float g_cfg_render_scale;
 }
 
 /* Dispatch helpers implemented in recomp_runtime.cpp */
@@ -476,6 +479,8 @@ void gtasa_glClear(uint32_t mask);
 void gtasa_glClearColor(float r, float g, float b, float a);
 void gtasa_glBufferData(uint32_t target, intptr_t size, const void *data, uint32_t usage);
 void gtasa_glBufferSubData(uint32_t target, intptr_t off, intptr_t size, const void *data);
+uint64_t gtasa_gl_stream_vb_upload(const void *data, uint32_t size);
+uint64_t gtasa_gl_stream_ib_upload(const void *data, uint32_t size);
 }
 
 static inline void a64_host_mutex_lock(A64Ctx * __restrict ctx) {

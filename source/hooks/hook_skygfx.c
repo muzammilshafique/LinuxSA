@@ -225,7 +225,7 @@ static void build_vertex_source_skygfx(uint32_t flags,
 
   if (has_env) {
     sb_emit(&sb, "  vec3 reflVector = normalize(WorldPos.xyz - CameraPosition.xyz);\n");
-    sb_emit(&sb, "  reflVector = reflVector - 2.0 * dot(reflVector, WorldNormal) * WorldNormal;\n");
+    sb_emit(&sb, "  reflVector = reflect(reflVector, WorldNormal);\n");
     if (flags & SKYGFX_FLAG_SPHERE_ENVMAP)
       sb_emit(&sb, "  Out_Refl = reflVector;\n");
     else
@@ -297,19 +297,18 @@ static void build_vertex_source_skygfx(uint32_t flags,
       /* PS2-style view-space reflected sun dot + envmap multiplier */
       sb_emit(&sb, "  vec3 ViewNormal = mat3(ViewMatrix) * WorldNormal;\n");
       sb_emit(&sb, "  vec3 ViewLight = mat3(ViewMatrix) * DirLightDirection;\n");
-      sb_emit(&sb, "  vec3 V = ViewLight - 2.0 * ViewNormal * dot(ViewNormal, ViewLight);\n");
+      sb_emit(&sb, "  vec3 V = reflect(ViewLight, ViewNormal);\n");
       sb_emit(&sb, "  float specAmt = EnvMapCoefficient * DirLightDiffuseColor.x;\n");
       sb_emit(&sb, "  Out_Spec.xyz = (V + vec3(1.0, 1.0, 0.0)) * 0.5;\n");
       sb_emit(&sb, "  Out_Spec.z = (Out_Spec.z < 0.0) ? specAmt : 0.0;\n");
-      sb_emit(&sb, "  Out_Spec.w = EnvMapCoefficient * DirLightDiffuseColor.x;\n");
+      sb_emit(&sb, "  Out_Spec.w = specAmt;\n");
     } else if (flags & SKYGFX_FLAG_SPHERE_ENVMAP) {
       sb_emit(&sb, "  float specAmt = pow(max(dot(reflVector, DirLightDirection), 0.0), %.1f) * EnvMapCoefficient * 2.0;\n",
               is_mali ? 9.0f : 10.0f);
       sb_emit(&sb, "  Out_Spec.xyz = specAmt * DirLightDiffuseColor;\n");
       sb_emit(&sb, "  Out_Spec.w = EnvMapCoefficient * DirLightDiffuseColor.x;\n");
     } else if (flags & ped_spec) {
-      sb_emit(&sb, "  vec3 reflVector = normalize(WorldPos.xyz - CameraPosition.xyz);\n");
-      sb_emit(&sb, "  reflVector = reflVector - 2.0 * dot(reflVector, WorldNormal) * WorldNormal;\n");
+      sb_emit(&sb, "  vec3 reflVector = reflect(normalize(WorldPos.xyz - CameraPosition.xyz), WorldNormal);\n");
       sb_emit(&sb, "  float specAmt = pow(max(dot(reflVector, DirLightDirection), 0.0), %.1f) * 0.125;\n",
               is_mali ? 5.0f : 4.0f);
       sb_emit(&sb, "  Out_Spec.xyz = specAmt * DirLightDiffuseColor;\n");
@@ -433,12 +432,11 @@ static void build_pixel_source_skygfx(uint32_t flags,
     /* Specular light / PS2 vehicle specdot */
     if (flags & SKYGFX_FLAG_LIGHT1) {
       if (flags & SKYGFX_FLAG_ENVMAP) {
-        sb_emit(&sb, "  vec2 unpack = (Out_Spec.xy - 0.5) * 2.0;\n");
-        sb_emit(&sb, "  vec3 specColor = vec3(Out_Spec.z, Out_Spec.z, Out_Spec.z);\n");
-        sb_emit(&sb, "  float dist = unpack.x * unpack.x + unpack.y * unpack.y;\n");
-        sb_emit(&sb, "  if (dist > 0.69 * 0.69) specColor *= 0.0;\n");
-        sb_emit(&sb, "  else if (dist > 0.67 * 0.67) specColor *= (0.69 * 0.69 - dist) / (0.69 * 0.69 - 0.67 * 0.67);\n");
-        sb_emit(&sb, "  fcolor.xyz += specColor;\n");
+        /* Branchless PS2 specdot (exact equivalent of 0.67..0.69 squared radius ramp) */
+        sb_emit(&sb, "  vec2 unpack = Out_Spec.xy * 2.0 - 1.0;\n");
+        sb_emit(&sb, "  float dist = dot(unpack, unpack);\n");
+        sb_emit(&sb, "  float specMask = clamp((0.4761 - dist) * 36.764706, 0.0, 1.0);\n");
+        sb_emit(&sb, "  fcolor.xyz += vec3(Out_Spec.z * specMask);\n");
       } else if (flags & (SKYGFX_FLAG_SPHERE_ENVMAP | ped_spec)) {
         sb_emit(&sb, "  fcolor.xyz += Out_Spec.xyz;\n");
       }
