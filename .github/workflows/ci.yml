@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: Build & Test (Linux x86_64)
+    runs-on: ubuntu-22.04
+
+    env:
+      SDL3_VERSION: release-3.2.10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld cmake ninja-build pkg-config patchelf \
+            libopenal-dev libmpg123-dev libegl-dev libgles2-mesa-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libxkbcommon-dev \
+            libwayland-dev libdecor-0-dev wayland-protocols \
+            libdbus-1-dev libudev-dev libasound2-dev libpulse-dev libpipewire-0.3-dev
+
+      - name: Cache SDL3
+        id: cache-sdl3
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sdl3-install
+          key: sdl3-${{ runner.os }}-${{ env.SDL3_VERSION }}-norpath
+
+      - name: Build SDL3 from source
+        if: steps.cache-sdl3.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "${{ env.SDL3_VERSION }}" https://github.com/libsdl-org/SDL.git "${{ runner.temp }}/sdl3-src"
+          cmake -S "${{ runner.temp }}/sdl3-src" -B "${{ runner.temp }}/sdl3-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${{ runner.temp }}/sdl3-install" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DSDL_SHARED=ON \
+            -DSDL_STATIC=OFF \
+            -DSDL_RPATH=OFF \
+            -DSDL_TEST_LIBRARY=OFF \
+            -DSDL_TESTS=OFF
+          cmake --build "${{ runner.temp }}/sdl3-build" -j"$(nproc)"
+          cmake --install "${{ runner.temp }}/sdl3-build"
+
+      - name: Configure LinuxSA (Release + $ORIGIN RPATH)
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/sdl3-install/lib/pkgconfig
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DGTASA_RECOMP_THINLTO_JOBS="$(nproc)" \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN'
+
+      - name: Build LinuxSA & tests
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Run unit tests
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/sdl3-install/lib
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIO_DRIVER: dummy
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Package & verify GAME/ archive
+        id: package
+        run: |
+          VERSION="ci-$(git rev-parse --short HEAD)"
+          bash scripts/package_release.sh build/LinuxSA "${{ runner.temp }}/sdl3-install/lib" "${VERSION}" dist
+          ARCHIVE="dist/LinuxSA-${VERSION}-linux-x86_64.tar.gz"
+          echo "archive=${ARCHIVE}" >> "${GITHUB_OUTPUT}"
+          echo "checksum=${ARCHIVE}.sha256" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinuxSA-GAME-linux-x86_64
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.checksum }}

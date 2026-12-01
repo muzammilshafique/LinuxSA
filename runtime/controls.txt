@@ -1,0 +1,60 @@
+# GTA:SA Linux unified controls -- Gamepad remaps & port-exclusive Keyboard keys.
+# Standard keyboard/mouse controls are configured in-game via Options -> Redefine Controls.
+# Format: MAPPING_ACTION BUTTON_NAME  (or MAPPING_ACTION = BUTTON_NAME)
+#         KEY_ACTION     KEY_NAME     (e.g. Left Alt, Keypad 8, Keypad 2, KEY_UNUSED)
+# Gamepad buttons: BUTTON_CROSS/A, BUTTON_CIRCLE/B, BUTTON_SQUARE/X, BUTTON_TRIANGLE/Y,
+#                  BUTTON_START, BUTTON_SELECT/BACK, BUTTON_L1/LB, BUTTON_R1/RB,
+#                  DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT, BUTTON_L3, BUTTON_R3,
+#                  BUTTON_L2/LT, BUTTON_R2/RT, BUTTON_UNUSED.
+# Edit a line to remap; delete it to use built-in default.
+
+# [Gamepad Controls]
+
+MAPPING_ATTACK                           BUTTON_R2
+MAPPING_SPRINT                           BUTTON_CROSS
+MAPPING_JUMP                             BUTTON_SQUARE
+MAPPING_CROUCH                           BUTTON_L3
+MAPPING_ENTER_CAR                        BUTTON_TRIANGLE
+MAPPING_BRAKE                            BUTTON_L2
+MAPPING_HANDBRAKE                        BUTTON_CROSS
+MAPPING_ACCELERATE                       BUTTON_R2
+MAPPING_CAMERA_CLOSER                    BUTTON_SELECT
+MAPPING_CAMERA_FARTHER                   BUTTON_SELECT
+MAPPING_HORN                             BUTTON_L3
+MAPPING_RADIO_PREV_STATION               DPAD_LEFT
+MAPPING_RADIO_NEXT_STATION               DPAD_RIGHT
+MAPPING_VITAL_STATS                      BUTTON_CIRCLE
+MAPPING_NEXT_WEAPON                      DPAD_RIGHT
+MAPPING_PREV_WEAPON                      DPAD_LEFT
+MAPPING_RADAR                            BUTTON_START
+MAPPING_PED_LOOK_BACK                    BUTTON_R3
+MAPPING_VEHICLE_LOOK_LEFT                BUTTON_L1
+MAPPING_VEHICLE_LOOK_RIGHT               BUTTON_R1
+MAPPING_VEHICLE_LOOK_BEHIND              BUTTON_UNUSED
+MAPPING_MISSION_START_AND_CANCEL         BUTTON_TRIANGLE
+MAPPING_MISSION_START_AND_CANCEL_VIGILANTE BUTTON_R3
+MAPPING_SWAP_WEAPONS_AND_PURCHASE        BUTTON_L1
+MAPPING_WEAPON_ZOOM_IN                   DPAD_UP
+MAPPING_WEAPON_ZOOM_OUT                  DPAD_DOWN
+MAPPING_ENTER_AND_EXIT_TARGETING         BUTTON_L2
+MAPPING_VEHICLE_BOMB                     BUTTON_CIRCLE
+MAPPING_TURRET_LEFT                      BUTTON_L1
+MAPPING_TURRET_RIGHT                     BUTTON_R1
+MAPPING_CONVERSATION_YES                 DPAD_UP
+MAPPING_CONVERSATION_NO                  DPAD_DOWN
+MAPPING_LOCK_HYDRAULICS                  BUTTON_R3
+MAPPING_FLIGHT_PRIMARY_ATTACK            BUTTON_SQUARE
+MAPPING_FLIGHT_SECONDARY_ATTACK          BUTTON_CIRCLE
+MAPPING_BUNNY_HOP                        BUTTON_L1
+MAPPING_TOGGLE_LANDING_GEAR              BUTTON_L3
+MAPPING_HYDRA_VTOL                       BUTTON_R3
+MAPPING_HYDRA_VTOL_UP                    DPAD_UP
+MAPPING_HYDRA_VTOL_DOWN                  DPAD_DOWN
+MAPPING_VEHICLE_FIRE                     BUTTON_CIRCLE
+MAPPING_BIKE_PEDAL                       BUTTON_CROSS
+
+# [Keyboard Extras -- controls not in the in-game Redefine Controls menu]
+KEY_WALK                                 Left Alt
+KEY_HYDRA_VTOL_TOGGLE                    Left Alt
+KEY_HYDRA_VTOL_UP                        Keypad 8
+KEY_HYDRA_VTOL_DOWN                      Keypad 2
