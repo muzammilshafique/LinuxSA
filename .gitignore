@@ -1,0 +1,49 @@
+# User game directory: keep GAME/README.md in git, ignore all user assets & binaries
+/GAME/*
+!/GAME/README.md
+
+# Build artifacts, packaging & PGO data
+build/
+build-*/
+cmake-build-*/
+dist/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+compile_commands.json
+*.profraw
+*.profdata
+
+# Generated binaries & libraries
+LinuxSA
+*.so
+*.a
+
+# Game assets & donor packages (if placed outside GAME/)
+*.apk
+*.obb
+/anim/
+/audio/
+/data/
+/models/
+/texdb/
+/textures/
+/text/
+
+# Game saves, runtime configs (keep runtime/ defaults), and logs
+*.set
+GTASAsf*.b
+appstate.txt
+controls.txt
+!runtime/controls.txt
+settings.conf
+!runtime/settings.conf
+Adjustable.cfg
+!runtime/Adjustable.cfg
+assetfile.txt
+!runtime/assetfile.txt
+*.log
+scache*.txt
+CINFO.BIN
